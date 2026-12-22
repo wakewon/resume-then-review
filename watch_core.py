@@ -389,6 +389,36 @@ DECISION = re.compile(r"等(?:待)?你.{0,12}(?:确认|决定|批准)|请(?:你)
                       r"waiting for (?:your |user )?(?:input|approval|confirmation)|need your (?:approval|decision)|[?？]\s*$", re.I)
 
 
+# Only classify a stop about this turn. An estimate of remaining capacity
+# is a reason to ask /usage, never a reading or a reset timestamp.
+QUOTA_HINT = re.compile(
+    r"(?:用量|额度|配额|限额|五小时|5\s*小时|周限).{0,16}(?:快到|将达|快用完|接近|逼近|用尽|耗尽|用完|上限|所剩不多|不多了|快没了|[9９]\d\s*%)"
+    r"|(?:快到|接近|即将达到).{0,8}(?:用量|额度|配额|限额)"
+    r"|(?:near(?:ing)?|approaching|almost at|running (?:low|out)).{0,28}(?:quota|usage|weekly|5.hour|rate limit)"
+    r"|(?:quota|usage limit).{0,16}(?:almost|near|exhausted|reached)", re.I)
+CHECKPOINT = re.compile(
+    r"停在|停下|暂停|收尾|阶段(?:性)?总结|暂告|先到这里|断点|还[没未]|尚未|未完成|待完成|余下|剩下|下一步|待续|重置后|恢复后|接着"
+    r"|\b(?:paus\w*|stopp?\w*|checkpoint|unfinished|remaining|next steps?|resume|after reset)\b", re.I)
+ASK = re.compile(r"是否|要不要|请.{0,5}(?:决定|授权|批准|确认)|可选[：:]|[?？]|(?:shall I|would you like|approve|hand off)", re.I)
+
+
+def checkpoint_excerpt(text, recent_warning=False):
+    lines = [line for line in _reply_lines(text)
+             if not line.startswith(("“", '"', MARK))
+             and not re.search(r"示例|举例|引用|例如|如果|假设|example|hypothetical|[“「].*(?:额度|用量)", line, re.I)]
+    plain = "\n".join(lines)
+    hit = QUOTA_HINT.search(plain)
+    if not CHECKPOINT.search(plain) and not suspected_checkpoint(text): return None
+    if CONTINUING.search(plain): return None
+    if not hit:
+        if not recent_warning or not re.search(r"阶段(?:性)?总结|停在这里|先收尾|断点|先暂停|checkpoint|pause here", plain, re.I):
+            return None
+        return plain[-1200:]
+    if len(plain) <= 1200: return plain
+    start = max(0, hit.start()-150)
+    return plain[start:start+597] + " … " + plain[-600:]
+
+
 def _reply_lines(text):
     if not isinstance(text, str): return
     fence, example = False, False
@@ -409,12 +439,15 @@ NEAR_LIMIT = re.compile(r"^(?:(?:本次|当前|你的|您的|本周|这次|这�
                         r"(?:(?:快(?:要)?|即将|马上(?:就)?)达?到(?:了)?|(?:已)?接近)上限")
 
 
+CONTINUING = re.compile(r"(?:我(?:会|将|仍|还|先|现在)?|正在|仍在|接下来|现在|马上)继续(?:工作|执行|跑|做|处理|写|检查|计算)")
+
+
 def suspected_checkpoint(text):
     """A near-limit warning is not a stop. Require a handoff and specific unfinished work."""
     lines = list(_reply_lines(text))
     if not any(NEAR_LIMIT.match(line) for line in lines): return False
     body = "\n".join(lines)
-    if re.search(r"(?:我(?:会|将|仍|还|先|现在)?|正在|仍在|接下来|现在|马上)继续(?:工作|执行|跑|做|处理|写|检查|计算)", body): return False
+    if CONTINUING.search(body): return False
     return bool(re.search(r"先停|停在这里|到此为止|先收尾|暂停|阶段(?:性)?(?:总结|小结)|清点(?:一下)?成果|已完成[：:]|交接", body)
                 and re.search(r"剩余(?:工作|任务|步骤|事项|部分|待办|[：:])|尚未完成|未完成[：:]|待办|下一步|还需(?:要)?|待继续", body))
 
@@ -439,6 +472,7 @@ GATES = {
     "tracking": "tracking usage stops only, no review",
     "ready": "ready", "untracked": "session is not enrolled", "disabled": "disabled", "clock": "clock moved backward",
     "deadline": "deadline reached", "conflict": "another client used this session during a managed run; no action",
+    "checkpoint": "checkpoint needs a matching AI verdict and timely official quota evidence",
     "external": "external jobs unknown", "jobs": "external jobs still running",
     "result": "waiting for successful Claude result and exit", "marker": "no validated final completion",
     "suspended": "the session went on after the completion line; needs a new line or your confirmation",
@@ -499,7 +533,8 @@ def new_session(root, t):
 
 def set_options(d, options):
     """Session-level choices shared by enrolment and later edits."""
-    checks = {"mode": lambda v: v in MODES, "when_open": lambda v: v in WHEN_OPEN, "permissions": lambda v: v in PERMISSIONS,
+    checks = {"checkpoint_score": lambda v: type(v) is int and 0 <= v <= 100,
+              "mode": lambda v: v in MODES, "when_open": lambda v: v in WHEN_OPEN, "permissions": lambda v: v in PERMISSIONS,
               "model": lambda v: v is None or (isinstance(v, str) and MODEL.fullmatch(v)),
               "max_turns": lambda v: type(v) is int and 1 <= v <= 200, "title": lambda v: v is None or (isinstance(v, str) and len(v) <= 200),
               **{k: (lambda v: type(v) is bool) for k in ("external", "announce", "wrapup")}}
@@ -511,6 +546,12 @@ def set_options(d, options):
 def attempted(inc):
     """Enough evidence to veto a duplicate launch, even without proof of progress."""
     return inc["native_seen"] or inc["manual_attempt"] or inc["progress"] or inc.get("activity_seen", False)
+
+
+def checkpoint_allowed(d, inc):
+    cp = inc.get("checkpoint")
+    return bool(cp and cp["state"] == "accepted" and d.get("checkpoint_score") == cp["minimum"]
+                and cp.get("full") and inc["kind"] in WINDOWS and not inc.get("needs_input"))
 
 
 def new_incident(t, cause="limit", **known):
@@ -857,6 +898,11 @@ class Store:
             # Evidence reads run outside the write lock. A later prompt, failure or stop wins.
             if e == "Stop" and turn != d.get("turn", 0): return None
             before = j(d)
+            if e in ("UserPromptSubmit", "Interrupt", *TOOL_EVENTS) and d["incident"]:
+                cp = d["incident"].get("checkpoint")
+                if cp:
+                    cp.pop("excerpt", None)
+                    cp["state"] = "stale"
             if e in ("UserPromptSubmit", "Stop", "StopFailure", "Interrupt", *TOOL_EVENTS):
                 d["turn"] = d.get("turn", 0) + 1
             detail, say = self._apply(c, s, d, x, e, t, owner, stops)
@@ -1025,18 +1071,35 @@ class Store:
         blocked = bool(decision or x.get("background_tasks") or x.get("session_crons"))
         if inc and not attempted(inc):
             # A trailing checkpoint must never clear an earlier StopFailure or erase a pending approval.
-            if blocked: inc["needs_input"] = True
+            if blocked or ASK.search(text): inc["needs_input"] = True
             return {"ignored": "stopped-at-limit", "needs_input": bool(inc.get("needs_input"))}
         if inc and inc["native_seen"]: d["recovery"] = {"status": "native-turn-ended", "at": t}
         d.update(incident=None, signals={}, phase="idle", waiting=None)
-        reported = reported_limit(text)
-        if reported or suspected_checkpoint(text):
+        report = reported_limit(text)
+        score = d.get("checkpoint_score", 0)
+        enabled = score and any(g["monitor"] for g in active_goals(d, t).values())
+        wrap = self._meta(c, "wrap")
+        recent_warning = bool(wrap and d["wrap_notice"] == wrap["id"] and wrap["resets_at"] > t)
+        excerpt = checkpoint_excerpt(text, recent_warning) if enabled else None
+        if report or excerpt or suspected_checkpoint(text):
             for g in active_goals(d, t).values(): suspend(g)
-            if not reported:
+            if not report and not excerpt:
                 d.update(phase="quota", incident=new_incident(t, "suspected", source="reply", needs_input=blocked, auto_blocked=True))
                 return {"suspected_checkpoint": True, "needs_input": blocked}
-            d.update(phase="quota", incident=new_incident(t, "reported", source="reply", needs_input=blocked))
-            return {"reported_limit": True, "needs_input": blocked}
+            d.update(phase="quota", incident=new_incident(t, "reported" if report else "suspected", source="reply", needs_input=blocked))
+            if enabled:
+                inc = d["incident"]
+                blocked = blocked or bool(ASK.search(text)) or any(
+                    not isinstance(x.get(k), list) for k in ("background_tasks", "session_crons"))
+                inc["needs_input"] = blocked
+                config = self._meta(c, "judge")
+                state = ("blocked" if blocked else "sensitive" if CREDENTIAL.search(text) else
+                         "pending" if config else "no-gateway")
+                inc["checkpoint"] = {"state": state, "minimum": score, "score": None,
+                                     "warning": recent_warning, "binding": h(j(config).encode())}
+                if state == "pending":
+                    inc["checkpoint"]["excerpt"] = excerpt or text[:1200]
+            return {"reported_limit": report, "suspected_checkpoint": not report, "needs_input": blocked}
         if decision:
             for r in stops.values():
                 if r["candidate"]: r.update(candidate=None, note={"code": "decision"})
@@ -1057,9 +1120,8 @@ class Store:
                 suspend(g)
             g["note"] = r["note"] and r["note"] | {"at": t}
             notes[label] = r["note"]["code"] if r["note"] else "accepted"
-        wrap = self._meta(c, "wrap")
         pending = [g for g in active_goals(d, t).values() if not g["completed"]]
-        if wrap and not blocked and d["wrap_notice"] == wrap["id"] and wrap["resets_at"] > t and pending and not accepted:
+        if recent_warning and not enabled and not blocked and pending and not accepted:
             d.update(phase="quota", incident=new_incident(t, "wrapup", kind=wrap["window"], reset_at=wrap["resets_at"], source="usage"))
             self._stretch(d, t)
         return {"goals": notes}
@@ -1147,9 +1209,10 @@ class Store:
         with self.tx() as c:
             t = self.clock()
             self._reading(c, windows, source, t)
+            limits = self._limits(c)
             for row in c.execute("select sid,version,body from sessions").fetchall():
                 d = json.loads(row["body"])
-                if self._confirm(d, windows, t): self._save(c, row["sid"], row["version"], d)
+                if self._confirm(d, windows, t, limits): self._save(c, row["sid"], row["version"], d)
             cool = self._meta(c, "cooldown")
             if cool and not self._full(windows, t): self._put(c, "cooldown", None)
 
@@ -1157,11 +1220,11 @@ class Store:
     def _full(windows, t, kind=None):
         return {k: w for k, w in windows.items() if (k in WINDOWS or k == kind) and w["used"] >= 100 and (w["resets_at"] or 0) > t}
 
-    def _confirm(self, d, windows, t):
+    def _confirm(self, d, windows, t, limits):
         """Let a fresh reading settle an open limit: a later reset time, or the go-ahead."""
         inc = d["incident"]
         if not inc or attempted(inc) or inc["auto_blocked"]: return False
-        if inc["cause"] == "reported" and not inc["reset_at"]:
+        if inc["cause"] in ("reported", "suspected") and not inc["reset_at"]:
             if inc.get("checked"): return False
             if t - inc["seen"] > 900:
                 inc["checked"] = t  # a later limit in another session cannot explain this stop
@@ -1170,10 +1233,22 @@ class Store:
         if full:
             kind = max(full, key=lambda k: full[k]["resets_at"])
             if full[kind]["resets_at"] < (inc["reset_at"] or 0): return False
+            cp = inc.get("checkpoint")
+            if cp and (cp.get("full") or 0 <= t - inc["seen"] <= 900):
+                cp["full"] = sorted(set(cp.get("full", [])) | full.keys())
             inc.update(kind=kind, reset_at=full[kind]["resets_at"], source="usage", confirmed=None)
             self._stretch(d, t)
-        elif inc["cause"] == "reported" and inc["reset_at"] is None:
-            inc["checked"] = t  # no corroborating plan limit; never turn this into a transient 429
+        elif inc["cause"] in ("reported", "suspected") and inc["reset_at"] is None:
+            cp = inc.get("checkpoint")
+            # A final turn can finish just before the meter catches up. Recheck
+            # once, never after the original 15-minute evidence window.
+            if cp and not inc.get("needs_input") and not cp.get("retry_at") and t - inc["seen"] <= 780 and any(
+                    k in WINDOWS and limits["wrap_" + k] <= w["used"] < 100 for k, w in windows.items()):
+                cp["retry_at"] = t + 120
+            elif not cp or t >= cp.get("retry_at", 0):
+                inc["checked"] = t  # no corroboration; never turn this into a transient 429
+        elif inc.get("checkpoint") and set(inc["checkpoint"].get("full", [])) - windows.keys():
+            inc["confirmed"] = None
         elif (inc["kind"] in WINDOWS and inc["kind"] not in windows) or any(w["used"] >= 100 for k, w in windows.items() if k in WINDOWS or k == inc["kind"]):
             # A full window with a missing or stale reset is not evidence of recovery.
             inc["confirmed"] = None
@@ -1200,6 +1275,7 @@ class Store:
             inc = d["incident"]
             if not inc or attempted(inc) or inc["cause"] == "suspected" or inc["native"] == "quota_auto_resume_stale":
                 raise Problem("no-incident", "no eligible quota incident to arm")
+            if inc.get("checkpoint"): raise Problem("no-incident", "a checkpoint requires official readings")
             if inc.get("needs_input"): raise Problem("busy", "this checkpoint is waiting for the user or background work")
             if not t <= reset <= t + 9 * 86400 or reset < inc["seen"]: raise Problem("bad-time", "reset time must be future and after incident")
             self._set_reset(inc, {"5h": "five_hour", "weekly": "seven_day"}.get(kind, kind), reset, "user")
@@ -1345,20 +1421,23 @@ class Store:
         if not i: return gate("no-incident")
         if attempted(i): return gate("native")
         if i.get("needs_input"): return gate("busy")
-        if i["cause"] == "suspected": return gate("no-reset")
+        if i["cause"] == "suspected" and not i.get("checkpoint"): return gate("no-reset")
         if i["auto_blocked"] or i["native"] == "quota_auto_resume_stale": return gate("native-off")
+        cp = i.get("checkpoint")
+        if cp and not checkpoint_allowed(d, i): return gate("checkpoint")
         reset = i["reset_at"] or i["reset_observed"]
         if not reset: return gate("no-reset")
         if t < reset + GRACE: return gate("grace", reset + GRACE)
         where = self.presence(d, s, agents)
         if where == "busy": return gate("busy")
         if where != "closed":
+            if cp and d["when_open"] != "idle": return gate("open")
             if d["when_open"] == "notify" or where == "unknown": return gate("open")
             if d["when_open"] == "idle":
                 idle = (d["agent"] or {}).get("idle")
                 client = self.idle_client(d, (agents or {}).get(s))
                 if (not client or not d["heard"] or d["heard"] < i["seen"]
-                        or i["cause"] != "limit" or i["kind"] not in WINDOWS): return gate("open")
+                        or (i["cause"] != "limit" and not checkpoint_allowed(d, i)) or i["kind"] not in WINDOWS): return gate("open")
                 if not idle or idle["client"] != client: return gate("idle-check", t + IDLE_SECONDS)
                 until = max(d["last"], idle["since"]) + IDLE_SECONDS
                 if t < until: return gate("idle-check", until)
@@ -1396,6 +1475,9 @@ class Store:
         if len(rows) >= limits["resume_per_day"]: return gate("budget", min(r["ts"] for r in rows) + 86400)
         last = max((r["ts"] for r in rows), default=0)
         if t < last + limits["resume_gap_minutes"] * 60: return gate("spacing", last + limits["resume_gap_minutes"] * 60)
+        cp = d["incident"].get("checkpoint")
+        if cp and cp["binding"] != h(j(self._meta(c, "judge")).encode()): return gate("checkpoint")
+        if cp and usage.get("error"): return gate("unconfirmed")
         if not d["incident"]["confirmed"]: return gate("unconfirmed")
         return None
 
@@ -1627,9 +1709,18 @@ class Store:
                              conflict=False, pending_result=False, waiting=None)
                     self._event(c, s, "owner-lost", t, {})
                     changed = True
+                cp = (d["incident"] or {}).get("checkpoint")
+                if cp and cp["state"] in ("pending", "checking") and (
+                        t > d["incident"]["seen"] + 900 or not d["enabled"]
+                        or d.get("checkpoint_score") != cp["minimum"]
+                        or not any(g["monitor"] for g in active_goals(d, t).values())
+                        or cp["binding"] != h(j(self._meta(c, "judge")).encode())):
+                    cp.pop("excerpt", None)
+                    cp["state"], changed = "stale", True
                 if live:
                     inc = d["incident"]
-                    if (inc and inc["reset_at"] and t >= inc["reset_at"] and not attempted(inc)
+                    if (inc and ((inc["reset_at"] and t >= inc["reset_at"]) or
+                                 (inc.get("checkpoint") and t > inc["seen"] + 5)) and not attempted(inc)
                             and not d["lease"] and live.get("status") == "busy"):
                         # The client can resume even if its Notification hook wasn't installed at startup.
                         inc["activity_seen"] = True

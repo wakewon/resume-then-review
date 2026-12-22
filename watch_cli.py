@@ -68,6 +68,7 @@ def look(store, me=None, label=None): return with_hooks(store, run.poll(store, m
 
 
 OPS = {
+    "assess-checkpoint": run.assess_checkpoint,
     "poll": look, "overview": show, "dispatch": run.dispatch, "sessions": setup.sessions, "leave": lambda st, me: st.leave(me),
     "enroll": enroll, "configure": lambda st, session, options: st.configure(session, **options),
     "rules": lambda st, session, goal, changes: st.rules(session, goal, **changes),
@@ -128,6 +129,7 @@ def print_status(view, only=None):
         if x["needs"] == "permission review":
             run = next(r for r in x["runs"] if r["action"] == "resume")
             print("  pending  review denied permissions for " + ", ".join(run["denied"]))
+        if x.get("checkpoint"): print("  checkpoint", x["checkpoint"])
         if x["incident"]: print(f"  limit    {x['incident']['text'] or x['incident']['kind'] or 'usage limit'} · resets {when(x['incident']['reset_at'], now)} · {x['resume']['text']}")
         for g in x["goals"]:
             state = "finished" if g["finished"] else g["gate"]["text"]
@@ -162,6 +164,7 @@ def parser():
     x.add_argument("--limit-notice", help="only the latest, still unresolved official limit notice for this session")
     x.add_argument("--monitor", action="store_true", help="enable monitoring")
     x.add_argument("--mode", choices=core.MODES, default="observe", help="managed may start the official client and spend subscription quota")
+    x.add_argument("--checkpoint-score", type=int, default=0, help="AI quota checkpoint threshold 1-100, 0 disables gateway assessment")
     x.add_argument("--when-open", choices=core.WHEN_OPEN, default="notify", help="idle appends to the original session. Do not use its panel concurrently: messages may be lost")
     x.add_argument("--permissions", choices=core.PERMISSIONS, default="readonly")
     x.add_argument("--all-external-jobs-tracked", action="store_true")
@@ -170,6 +173,7 @@ def parser():
     x.add_argument("--goal", type=P, action="append", required=True, help="goal file; repeat for several goals")
     x.add_argument("--mode", choices=core.MODES, default="observe")
     x.add_argument("--permissions", choices=core.PERMISSIONS, default="readonly", help="what automatic continuations may do")
+    x.add_argument("--checkpoint-score", type=int, default=0, help="AI quota checkpoint threshold 1-100, 0 disables gateway assessment")
     x.add_argument("--when-open", choices=core.WHEN_OPEN, default="notify", help="idle appends to the original session. Do not use its panel concurrently: messages may be lost")
     x.add_argument("--claude-model", help="model for managed runs, e.g. haiku")
     x.add_argument("--max-turns", type=int, default=30)
@@ -256,14 +260,14 @@ def main(argv=None):
         if a.limit_notice and not a.last_active: raise Problem("bad-time", "include the time of the official notice")
         existing = {"open": bool(row), "at": core.timestamp(a.last_active) if a.last_active else st.clock(), "notice": a.limit_notice}
         emit(st.enroll(a.session, a.workspace, [core.LIMIT_GOAL], {"review": "none", "monitor": a.monitor},
-                       dict(mode=a.mode, permissions=a.permissions, external=a.all_external_jobs_tracked, when_open=a.when_open,
+                       dict(mode=a.mode, checkpoint_score=a.checkpoint_score, permissions=a.permissions, external=a.all_external_jobs_tracked, when_open=a.when_open,
                             title=a.title or (row or {}).get("name"), announce=False, wrapup=False),
                        active=bool(row and (row["status"] != "idle" or row["waitingFor"])), existing=existing))
     elif a.cmd == "enroll":
         if a.review == "gui-queue" and not a.confirm_gui_review_readonly: raise Problem("bad-rule", "configure the dedicated GUI reviewer as read-only, then explicitly confirm")
         emit(st.enroll(a.session, a.workspace, [core.load_goal(g) for g in a.goal],
                        dict(review=a.review, gui_thread=a.gui_thread, idle=a.idle_seconds, hours=a.max_hours, require_close=a.require_close, monitor=a.monitor),
-                       dict(mode=a.mode, permissions=a.permissions, when_open=a.when_open, model=a.claude_model, max_turns=a.max_turns,
+                       dict(mode=a.mode, checkpoint_score=a.checkpoint_score, permissions=a.permissions, when_open=a.when_open, model=a.claude_model, max_turns=a.max_turns,
                             external=a.all_external_jobs_tracked, announce=not a.no_announce)))
     elif a.cmd in ("hooks-install", "hooks-remove"):
         plan = setup.hooks_plan(a.workspace, st.home, a.cmd == "hooks-remove")

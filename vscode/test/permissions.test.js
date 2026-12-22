@@ -157,3 +157,34 @@ test('automatic review binds the key to its configuration and drops inherited bi
   assert.equal(core.environment(env).WATCH_GATEWAY_CONFIG, undefined);
   assert.throws(() => core.dispatch({}, {}, 'key'), /网关配置/);
 });
+
+test('a VS Code observer can assess a checkpoint with its bound gateway while a terminal runs', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'rtr-checkpoint-'));
+  const extensionPath = path.join(__dirname, '..');
+  const f = make({extensionPath, folders: []});
+  t.after(() => {
+    for (const sub of f.context.subscriptions) sub.dispose();
+    fs.rmSync(home, {recursive: true, force: true});
+  });
+  const config = {...core.defaults, base: 'https://fixture.invalid'};
+  const x = {session: '00000000-0000-4000-8000-000000000001', goals: [], runs: [],
+    incident: {id: 'event'}, checkpoint: {pending: true}};
+  const view = {projects: [], sessions: [x], attention: [], usage: {}, ready: [], mine: false, judge: config};
+  const sent = [];
+  t.mock.method(core, 'installation', async () => ({version: require('../package.json').version, tool: 'unused', home}));
+  t.mock.method(core, 'call', async (at, op, args, key) => {
+    if (op === 'poll') return view;
+    if (op === 'assess-checkpoint') {
+      sent.push({args,key});
+      x.checkpoint.pending = false;
+      return true;
+    }
+  });
+  const host = await load(f.api, path.join(extensionPath, 'extension.js')).activate(f.context);
+  await host.look();
+  assert.equal(sent.length, 0);
+  await f.context.secrets.store(core.secretName, JSON.stringify({scope:core.scope(config), key:'fixture'}));
+  await host.look();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, [{args:{session:x.session, incident:'event', config},key:'fixture'}]);
+});

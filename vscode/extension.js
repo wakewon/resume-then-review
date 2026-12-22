@@ -79,6 +79,11 @@ async function activate(context) {
           if (!moved) await moveGateway();
           dueAt = Date.now() + pause() * 1000;
           start(view.ready);
+          // The terminal may hold the polling lease but has no access to VS Code's SecretStorage.
+          // The CLI atomically claims each assessment even across separate extension hosts.
+          for (const x of view.sessions) {
+            if (x.checkpoint?.pending && view.judge) void assessCheckpoint(x, view.judge);
+          }
           tell();
         } else { view = null; dueAt = Date.now() + 300000; }
         trouble = null;
@@ -113,6 +118,18 @@ async function activate(context) {
       watcher.folder = at.home;
       watcher.on('error', () => { watcher?.close(); watcher = undefined; });
     } catch { watcher = undefined; }          // the timer below still looks every few minutes
+  }
+
+  async function assessCheckpoint(x, config) {
+    const id = x.incident.id, task = 'checkpoint:' + id;
+    if (tasks.has(task)) return;
+    tasks.add(task);
+    try {
+      const key = await credential(config);
+      if (!key || disposed) return;
+      if (await ask('assess-checkpoint', {session: x.session, incident: id, config}, key)) void fresh();
+    } catch (e) { log.warn('阶段总结预检失败，已暂停续跑。'); }
+    finally { tasks.delete(task); }
   }
 
   function start(items) {

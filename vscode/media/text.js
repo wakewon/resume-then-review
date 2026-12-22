@@ -175,11 +175,13 @@
     if (i.attempted || g.code === 'native') return '已检测到续跑尝试或会话活动，暂不重复启动，任务进展待核实';
     if (i.needs_input) return '工作未完成，还有待确认事项或后台任务，暂不续跑';
     if (i.native === 'quota_auto_resume_stale') return '重置时电脑处于睡眠状态，Claude Code 正等待你在原会话按回车';
-    if (i.cause === 'suspected') return '疑似因额度提前收尾，仍有工作未完成，暂不自动续跑';
+    if (i.cause === 'suspected' && !x.checkpoint) return '疑似因额度提前收尾，仍有工作未完成，暂不自动续跑';
     const auto = x.goals.some(y => y.monitor && !y.completed), until = clock(g.until, now);
-    const what = i.cause === 'reported' && !i.reset_at ? '回复提到额度中断，工作未完成' : i.kind === 'transient' ? '遇到临时限流' : i.cause === 'wrapup' ? `${windowName(i.kind)}快用完，已先收尾` : `${windowName(i.kind)}用完`;
+    if (x.checkpoint && g.code === 'checkpoint') return checkpointText(x.checkpoint);
+    const what = (i.cause === 'reported' || x.checkpoint) && !i.reset_at ? '回复提到额度中断，工作未完成' : i.kind === 'transient' ? '遇到临时限流' : i.cause === 'wrapup' ? `${windowName(i.kind)}快用完，已先收尾` : `${windowName(i.kind)}用完`;
     const reset = i.reset_at && i.kind !== 'transient' ? (i.reset_at > now ? `，${clock(i.reset_at, now)} 重置` : i.confirmed ? '，已确认恢复' : '，重置时间已到，尚未确认') : '';
     const say = {
+      checkpoint: '，阶段总结或官方额度证据不足，暂停续跑',
       tracking: '，仅监控额度，不送审',
       open: '，会话还开着，请在原窗口继续', observe: '，恢复后提醒你', 'native-off': '，Claude Code 已停止等待', 'no-reset': '，还没有可靠的重置时间', 'goals-done': '，目标都已完成，不需要继续',
       'resume-cap': '，连续自动续跑次数用完了', external: '，等你确认外部作业的情况', jobs: '，等外部作业结束', deadline: '，有效期已过', conflict: '，另一个窗口也用了这个会话', claimed: '，上次自动续跑没有成功',
@@ -223,6 +225,7 @@
       case 'suspected-checkpoint': return ['疑似因额度提前收尾，工作未完成。尚无明确的限额事件，不自动续跑。', [go]];
       case 'native-waiting': return ['重置时电脑长时间休眠。请在原会话按回车确认，监控器不会代为继续。', [go]];
       case 'checkpoint-input': return ['工作未完成，还有待确认事项或后台任务，请先在原会话核对。', [go]];
+      case 'checkpoint-hold': return ['阶段总结的中断证据不足或预检不可用，请在原会话核对。', [go]];
       case 'native-stopped': return ['Claude Code 停止了等待，需要你确认下一次重置时间。', [['填写重置时间', 'arm'], go]];
       case 'reset-unknown': return ['遇到额度上限，但没拿到重置时间。', [['读取额度', 'usage'], ['填写重置时间', 'arm']]];
       case 'waiting': {
@@ -284,6 +287,7 @@
   };
 
   const EVENT = {
+    checkpoint: '阶段总结预检',
     enroll: '登记目标', SessionStart: '会话开始', UserPromptSubmit: '收到新消息', Stop: '回复结束', StopFailure: '回复中断', SessionEnd: '会话关闭', Interrupt: '你中断了回复', Notification: '官方额度通知', PostToolBatch: '发送收尾提醒或目标说明',
     'claim-released': '上次准备中断，已释放名额', 'progress-by-list': '官方列表显示会话已在工作',
     'claim-resume': '准备自动续跑', 'dispatch-resume': '开始自动续跑', 'result-resume': '自动续跑结束', 'claim-review': '准备审阅', 'dispatch-review': '开始审阅', 'result-review': '审阅结束', forked: '在副本中继续',
@@ -306,5 +310,15 @@
     return (EVENT[e.event] || e.event) + (more.length ? ' · ' + more.join('，') : '');
   }
 
-  Object.assign(root, {unstarted, running, stateText, clock, span, windowName, problem, goalText, goalTone, limitText, runText, attention, checkText, noteText, eventText, MODE, PERMISSION, REVIEW, VERDICT, PRESENCE, NEEDS, HOOKS, CHECK, LIMIT, PROBLEM, EVENT, DUE});
+  function checkpointText(cp) {
+    const state = {
+      pending: cp.pending ? '等待网关判定，请保持已配置网关的 VS Code 开启' : '判定已过期或已停用',
+      sensitive: '回复可能含凭据，未发送', checking: '网关判定中', blocked: '有待确认事项或后台状态不明', stale: '会话或配置已变化',
+      error: '网关未返回有效判定', 'no-gateway': '未配置网关', hold: '低于阈值或需人工核对',
+      accepted: cp.full ? '已取得满额证据，仍须核对恢复和会话状态' : '缺少及时的官方满额证据'
+    }[cp.state] || '待核对';
+    return '阶段总结 · ' + (cp.score == null ? '' : '评分 ' + cp.score + '，阈值 ' + cp.minimum + ' · ') + state;
+  }
+
+  Object.assign(root, {checkpointText, unstarted, running, stateText, clock, span, windowName, problem, goalText, goalTone, limitText, runText, attention, checkText, noteText, eventText, MODE, PERMISSION, REVIEW, VERDICT, PRESENCE, NEEDS, HOOKS, CHECK, LIMIT, PROBLEM, EVENT, DUE});
 })(typeof module === 'object' && module.exports ? module.exports : (globalThis.texts = {}));

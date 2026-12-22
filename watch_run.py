@@ -123,8 +123,16 @@ def usage_due(usage, limits, sessions, t):
     """Why a new reading is worth it now, or None. Readings follow events: a stop, a passed reset, or work near a limit."""
     failures, at = usage.get("failures", 0), usage.get("at") or 0
     if usage.get("error") in ("usage-model-call", "usage-format") and t < usage["tried"] + 86400: return None
-    if t < (usage.get("tried") or 0) + min(3600, 120 * 2 ** min(failures, 5)): return None
     if sum(x > t - 86400 for x in usage.get("log", ())) >= limits["usage_per_day"]: return None
+    if not failures:
+        for d in sessions:
+            i = d.get("incident")
+            if (i and i.get("checkpoint") and not i.get("checked") and not i["reset_at"]
+                    and d["enabled"] and any(g["monitor"] for g in core.active_goals(d, t).values())
+                    and not (core.attempted(i) or i["auto_blocked"])
+                    and (usage.get("tried") or 0) < i["seen"] <= t <= i["seen"] + 900):
+                return "checkpoint"
+    if t < (usage.get("tried") or 0) + min(3600, 120 * 2 ** min(failures, 5)): return None
     windows = [w for w in (usage.get("windows") or {}).values() if (w["resets_at"] or 0) > t]
     used = max((w["used"] for w in windows), default=0)
     for d in sessions:
@@ -132,8 +140,12 @@ def usage_due(usage, limits, sessions, t):
         inc = d["incident"]
         if inc and not (core.attempted(inc) or inc["auto_blocked"]):
             reset = inc["reset_at"] or inc["reset_observed"]
-            if reset is None and not inc["confirmed"] and not inc.get("checked"): return "limited"
-            if reset and t >= reset + GRACE and not inc["confirmed"]: return "reset"
+            if reset is None and not inc["confirmed"] and not inc.get("checked"):
+                cp = inc.get("checkpoint")
+                if cp and (t < cp.get("retry_at", 0) or t > inc["seen"] + 900): continue
+                return "limited"
+            if reset and t >= reset + GRACE and (not inc["confirmed"] or (inc.get("checkpoint") and usage.get("error"))):
+                return "reset"
         elif d["wrapup"] and not inc:
             if d["phase"] == "idle" and at < d["last"] and t - at >= 600: return "stopped"
             if d["phase"] == "active" and t - d["last"] < 7200 and t - at >= (1800 if used < 50 else 900 if used < 75 else 360): return "working"
@@ -546,6 +558,56 @@ def queue_review(store, q, packet, thread):
     return "queued_unverified", {"backend": "gui-queue", "packet": str(packet), "thread": thread}, None
 
 
+def pending_checkpoint(d, t):
+    inc = d and d.get("incident")
+    cp = inc and inc.get("checkpoint")
+    return bool(cp and cp["state"] == "pending" and cp.get("excerpt")
+                and d["enabled"] and d.get("checkpoint_score") == cp["minimum"]
+                and 0 <= t - inc["seen"] <= 900
+                and not (core.attempted(inc) or inc.get("needs_input") or inc["auto_blocked"])
+                and any(g["monitor"] for g in core.active_goals(d, t).values()))
+
+
+def assess_checkpoint(store, session, incident, config, *, client=None):
+    """One claim across VS Code windows and terminal. Never hold SQLite during HTTP."""
+    import judge_gateway as gateway
+    s = sid(session)
+    with store.tx() as c:
+        t = store.clock()
+        v, d = store._get(c, s)
+        if not pending_checkpoint(d, t) or d["incident"]["id"] != incident: return False
+        cp = d["incident"]["checkpoint"]
+        saved = store._meta(c, "judge")
+        if not saved or config != saved or cp["binding"] != h(j(saved).encode()): return False
+        made = gateway.configure(**saved)
+        if client is not None and client != made: return False
+        excerpt = cp.pop("excerpt")
+        if cp.get("warning"):
+            excerpt = "[Client issued a near-quota wrap-up notice.]\n" + excerpt[:1150]
+        cp["state"] = "checking"
+        store._save(c, s, v, d)
+    try:
+        score = gateway.checkpoint(made, excerpt)
+    except gateway.GatewayError:
+        score = None
+    with store.tx() as c:
+        t = store.clock()
+        v, d = store._get(c, s)
+        i = d and d.get("incident")
+        if not i or i["id"] != incident: return False
+        cp = i["checkpoint"]
+        stale = (not d["enabled"] or d.get("checkpoint_score") != cp["minimum"]
+                 or not any(g["monitor"] for g in core.active_goals(d, t).values())
+                 or store._meta(c, "judge") != saved or t > i["seen"] + 900
+                 or core.attempted(i) or i.get("needs_input") or i["auto_blocked"])
+        cp["score"] = score
+        cp["state"] = ("stale" if stale else "error" if score is None else
+                       "accepted" if score >= cp["minimum"] else "hold")
+        store._save(c, s, v, d)
+        store._event(c, s, "checkpoint", t, {"state": cp["state"], "score": score})
+        return True
+
+
 def prejudge(store, payload, config=None):
     """Optional second opinion on the final wording. It can only hold a review back."""
     import judge_gateway as gateway
@@ -619,7 +681,9 @@ def attention(d, view, t, readable=True):
         why, reset = view["resume"]["code"], inc["reset_at"] or inc["reset_observed"]
         if inc.get("needs_input"): add("checkpoint-input")
         elif inc["native"] == "quota_auto_resume_stale": add("native-waiting")
-        elif inc["cause"] == "suspected": add("suspected-checkpoint")
+        elif inc["cause"] == "suspected" and not inc.get("checkpoint"): add("suspected-checkpoint")
+        elif why == "checkpoint" and inc.get("checkpoint", {}).get("state") in ("hold", "error", "no-gateway", "sensitive", "stale"):
+            add("checkpoint-hold")
         elif inc["auto_blocked"]: add("native-stopped")
         elif inc["cause"] == "reported" and not reset: add("reported-limit")
         elif not reset and why == "no-reset" and t - inc["seen"] > 900: add("reset-unknown")
@@ -669,6 +733,12 @@ def overview(store, listing=None, me=None):
             resume_gate = store._check(c, s, row["version"], d, "resume", None, listing) or gate("ready")
             view = {k: d[k] for k in ("root", "title", "client", "mode", "when_open", "permissions", "model", "max_turns", "external", "announce", "wrapup", "enabled",
                                       "phase", "host", "heard", "created", "last", "conflict", "recovery", "waiting", "resumes", "parent", "child")}
+            view["checkpoint_score"] = d.get("checkpoint_score", 0)
+            cp = (d["incident"] or {}).get("checkpoint")
+            if cp and cp.get("retry_at") and not d["incident"]["reset_at"]:
+                due.append(cp["retry_at"])
+            view["checkpoint"] = ({k: cp[k] for k in ("state","score","minimum")} |
+                                  {"pending": pending_checkpoint(d, t), "full": bool(cp.get("full"))}) if cp else None
             view |= {"session": s, "running": d["lease"], "presence": store.presence(d, s, listing), "needs": (listing or {}).get(s, {}).get("waitingFor"),
                      "jobs": sorted(d["jobs"]), "resume": resume_gate,
                      "incident": d["incident"] and {k: d["incident"][k] for k in ("id", "seen", "cause", "kind", "reset_at", "source", "text", "native", "confirmed")},
@@ -766,6 +836,8 @@ def watch(store, only=None, live=False, interval=30, judge=None, tell=print):
             view = poll(store, me if live else None, "terminal", only=only if live else None)
             for x in view["sessions"]:
                 if only not in (None, x["session"]): continue
+                if live and judge and view["judge"] and (x.get("checkpoint") or {}).get("pending"):
+                    assess_checkpoint(store, x["session"], x["incident"]["id"], view["judge"], client=judge)
                 state = {"resume": x["resume"]["text"]} | {g["id"]: g["gate"]["text"] for g in x["goals"]}
                 if told.get(x["session"]) != state: tell({"session": x["session"], "waiting": state})
                 told[x["session"]] = state
@@ -781,7 +853,14 @@ def watch(store, only=None, live=False, interval=30, judge=None, tell=print):
                 mine = next((x for x in view["sessions"] if x["session"] == only), None)
                 if not mine: raise Problem("untracked", "session is not enrolled")
                 if not mine["enabled"] or not any(g["enabled"] and not g["finished"] and store.clock() < g["deadline"] for g in mine["goals"]): break
-            STOP.wait(max(5, min(interval, (view["next_due"] or view["now"] + interval) - view["now"] + 1)))
+            delay = max(5, min(interval, (view["next_due"] or view["now"] + interval) - view["now"] + 1))
+            if live and any(x.get("checkpoint_score") for x in view["sessions"]):
+                stamp = store.db.stat().st_mtime_ns
+                end = time.monotonic() + delay
+                while not STOP.wait(1) and time.monotonic() < end:
+                    if store.db.stat().st_mtime_ns != stamp: break
+            else:
+                STOP.wait(delay)
         for thread in busy.values():
             while thread.is_alive(): thread.join(1)
     except BaseException:

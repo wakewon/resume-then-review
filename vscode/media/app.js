@@ -68,7 +68,7 @@ const S = {
   add: null, lib: null, doctor: null, limits: null, gateway: null, pending: null,
 };
 const RULES = {review: 'cli', idle: 600, hours: 168, require_close: false, judge: false, allow_background: false, gui_thread: ''};
-const OPTIONS = {mode: 'managed', permissions: 'edit', when_open: 'notify', model: '', max_turns: 30, announce: true, wrapup: true, external: false};
+const OPTIONS = {checkpoint_score: 0, mode: 'managed', permissions: 'edit', when_open: 'notify', model: '', max_turns: 30, announce: true, wrapup: true, external: false};
 const view = () => S.host?.view;
 const sessionOf = id => view()?.sessions.find(x => x.session === id);
 const nameOf = x => x.title || '会话 ' + x.session.slice(0, 8);
@@ -319,6 +319,7 @@ function goalRow(x, g) {
 function sessionDetail(x) {
   const id = x.session, set = (name, value) => op('set' + id, 'configure', {session: id, options: {[name]: value}}, '已保存。');
   return h('div.detail', null,
+    x.checkpoint && h('p.quiet', null, T.checkpointText(x.checkpoint)),
     x.goals.map(g => goalDetail(x, g)),
     more('set' + id, '会话设置', () => optionFields(x, set, {title: true})),
     more('jobs' + id, `外部作业${x.jobs.length ? `（${x.jobs.length}）` : ''}`, () => jobs(x)),
@@ -367,6 +368,9 @@ function optionFields(o, set, {title} = {}) {
       o.mode === 'managed' && field('每次续跑最多几轮', h('input', {type: 'number', min: 1, max: 200, value: o.max_turns, onchange: e => set('max_turns', Number(e.target.value))}), '到上限会停下并告诉你。')),
     h('datalist', {id: 'models'}, ['opus', 'sonnet', 'haiku'].map(value => h('option', {value}))),
     check('把目标告诉 Claude', o.announce, v => set('announce', v), '通过 Hook 告诉它目标、验收项和完成时要写的那一行。关闭后需要你自己说明。'),
+    field('阶段总结中断识别阈值', h('input', {type: 'number', min: 0, max: 100, step: 1, value: o.checkpoint_score ?? 0,
+      onchange: e => set('checkpoint_score', Number(e.target.value))}),
+      '0 关闭。1–100 分，建议 75，越低越宽松。开启会将疑似额度中断的回复片段（最多 1200 字）发给已保存的网关。仍须官方满额和恢复读数。'),
     check('额度快用完时提醒 Claude 先收尾', o.wrapup, v => set('wrapup', v), '在 5 小时或本周额度接近上限时，请它停在一个干净的位置并记下进度。'),
   ];
   return [
@@ -624,7 +628,7 @@ function settings() {
       h('div.limits', null, Object.entries(T.LIMIT).map(([k, [label, unit, help]]) => h('label', {key: k}, h('span', null, label, help && h('small', null, help)), h('span.row', null, h('input', {type: 'number', value: v.limits[k], min: 0, onchange: e => { const value = Number(e.target.value); op('limits', 'limits', {changes: {[k]: value}}, '已保存。').then(ok => { if (!ok) e.target.value = v.limits[k]; else call('look'); }); }}), unit)))),
       check('允许自动续跑使用付费额度', !!v.limits.paid_usage, on => op('limits', 'limits', {changes: {paid_usage: Number(on)}}, '已保存。').then(() => call('look')), '只在你的账号开启了付费额度（usage credits）时有区别。关闭时，套餐额度再次用完就停下，等下次重置。'),
       check('Codex 不能只限定在审阅包内读取时，仍然送审', !!v.limits.broad_read, on => op('limits', 'limits', {changes: {broad_read: Number(on)}}, '已保存。').then(() => call('look')), '这样审阅过程中 Codex 可能读到审阅包以外的文件。一般不需要打开。')),
-    h('section.box', null, h('h2', null, '预检网关', h('small', null, '可选')), h('p.quiet', null, '送审前用一个便宜的模型看一眼最后的回复，拦下没有明确说全部完成的情况，省下一次审阅。它只能拦下，不能代替审阅。目标、验收项说明和最后的回复会发到你填写的地址。'),
+    h('section.box', null, h('h2', null, '预检网关', h('small', null, '可选')), h('p.quiet', null, '在会话设置中可另行开启阶段总结识别。送审前用一个便宜的模型看一眼最后的回复，拦下没有明确说全部完成的情况，省下一次审阅。它只能拦下，不能代替审阅。目标、验收项说明和最后的回复会发到你填写的地址。'),
       h('div.fields', null, field('协议', choose(g.provider, {anthropic: 'Anthropic Messages', openai: 'OpenAI Chat Completions'}, v2 => { g.provider = v2; draw(); })), field('认证方式', choose(g.auth, {bearer: 'Authorization: Bearer', 'x-api-key': 'x-api-key', 'api-key': 'api-key', 'x-goog-api-key': 'x-goog-api-key'}, v2 => { g.auth = v2; draw(); })),
         field('基础地址', h('input', {value: g.base, placeholder: 'https://gateway.example.com', oninput: type('base')}), '只填到域名或 /v1，不要包含具体接口路径。'), field('模型', h('input', {value: g.model, oninput: type('model')})), field('输出上限', h('input', {type: 'number', min: 16, max: 4096, value: g.max_tokens, oninput: type('max_tokens')}))),
       h('p.quiet', null, dot(gw.key ? 'ok' : 'off'), gw.key ? (gw.tested && !changed ? ' 已测试通过，密钥保存在系统的安全存储里。' : ' 已有这个地址的密钥，还没有测试。') : gw.stored ? ' 保存的密钥属于另一个地址或认证方式，测试时会请你重新填写。' : ' 还没有密钥，测试时会请你填写。'),
