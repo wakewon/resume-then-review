@@ -198,6 +198,17 @@ class Checkpoint(Base):
     def test_ongoing_work_excluded(self):
         self.assertIsNone(self.start("当前用量快到上限。阶段总结，下一步我继续工作。"))
 
+    def test_smoke_only_uses_bound_gateway_and_no_session(self):
+        import watch_cli
+        self.store.put("judge", CONFIG)
+        with patch.object(gateway, "checkpoint", return_value=88) as send:
+            with self.problem("judge-missing"):
+                watch_cli.checkpoint_check(self.store, CONFIG | {"model": "other"})
+            self.assertEqual(watch_cli.checkpoint_check(self.store, CONFIG), {"fixture": True, "score": 88})
+            send.assert_called_once()
+            self.assertIn("虚构样表", send.call_args.args[1])
+        self.assertEqual(run.overview(self.store)["sessions"], [])
+
     def test_transport(self):
         for provider, sample in (("anthropic",AN),("openai",OA)):
             conf=gateway.configure(**(CONFIG|{"provider":provider}))

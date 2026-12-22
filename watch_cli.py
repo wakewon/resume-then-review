@@ -47,6 +47,16 @@ def judge_check(store, config=None):
     return {"provider": made.provider, "fixture": True, "label": gateway.classify(made, gateway.SMOKE)}
 
 
+def checkpoint_check(store, config):
+    """Exercise only the classifier, without enrolling a session or writing an incident."""
+    import judge_gateway as gateway
+    if not config or config != store.meta("judge"):
+        raise Problem("judge-missing", "gateway changed before the checkpoint test")
+    text = "当前用量快到上限，我先停在这里。已完成三份虚构样表中的两份。剩余任务：额度重置后，按相同规则核对第三份并汇总结果。"
+    score = gateway.checkpoint(gateway.configure(**config), core.checkpoint_excerpt(text))
+    return {"fixture": True, "score": score}
+
+
 def usage_now(store):
     usage = store.meta("usage") or {}
     if store.clock() < (usage.get("tried") or 0) + 30: raise Problem("too-soon", "the last reading is less than 30 seconds old")
@@ -68,7 +78,7 @@ def look(store, me=None, label=None): return with_hooks(store, run.poll(store, m
 
 
 OPS = {
-    "assess-checkpoint": run.assess_checkpoint,
+    "checkpoint-check": checkpoint_check, "assess-checkpoint": run.assess_checkpoint,
     "poll": look, "overview": show, "dispatch": run.dispatch, "sessions": setup.sessions, "leave": lambda st, me: st.leave(me),
     "enroll": enroll, "configure": lambda st, session, options: st.configure(session, **options),
     "rules": lambda st, session, goal, changes: st.rules(session, goal, **changes),

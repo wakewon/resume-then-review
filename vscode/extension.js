@@ -517,6 +517,17 @@ async function activate(context) {
   register('open', id => open('home', core.validId(id) ? id : undefined));
   register('setup', node => open('add', node?.p?.root));
   register('gateway', () => open('settings'));
+  register('checkpointCheck', async () => {
+    await fresh();
+    const config = view?.judge, key = config && await credential(config);
+    if (!key) throw new Error('没有可用于当前网关的已保存密钥，请检查网关设置。');
+    const thresholds = [...new Set(view.sessions.filter(x => x.enabled && x.goals.some(g => g.monitor))
+      .map(x => x.checkpoint_score).filter(Boolean))];
+    const {score} = await ask('checkpoint-check', {config}, key);
+    const result = thresholds.map(n => '阈值 ' + n + (score >= n ? ' 已通过' : ' 未通过')).join('，');
+    window.showInformationMessage('阶段总结虚构样例 · ' + (score ? 'STOP ' + score : 'HOLD') +
+      (result ? ' · ' + result : '') + '。未触发续跑。');
+  });
   register('refresh', fresh);
   register('install', async () => { await calls.install(); window.showInformationMessage(`${NAME}：命令行部分 ${at.version} 已就绪。`); });
   register('pauseAll', async () => { const {paused} = await op('pause-all', {}); await fresh(); window.showInformationMessage(paused ? `已暂停 ${paused} 个目标的自动步骤。正在运行的步骤会继续完成，可以在管理页停止。` : '没有开启的自动步骤。'); });

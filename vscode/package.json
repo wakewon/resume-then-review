@@ -19,6 +19,7 @@
       { "command": "sessionWatch.open", "category": "Resume Then Review", "title": "打开管理页", "icon": "$(open-preview)" },
       { "command": "sessionWatch.setup", "category": "Resume Then Review", "title": "添加监控", "icon": "$(add)" },
       { "command": "sessionWatch.gateway", "category": "Resume Then Review", "title": "设置与诊断", "icon": "$(settings-gear)" },
+      { "command": "sessionWatch.checkpointCheck", "category": "Resume Then Review", "title": "测试阶段总结识别 (Checkpoint Test)" },
       { "command": "sessionWatch.refresh", "category": "Resume Then Review", "title": "刷新", "icon": "$(refresh)" },
       { "command": "sessionWatch.pauseAll", "category": "Resume Then Review", "title": "全部暂停", "icon": "$(debug-pause)" },
       { "command": "sessionWatch.install", "category": "Resume Then Review", "title": "安装或更新命令行部分" },
