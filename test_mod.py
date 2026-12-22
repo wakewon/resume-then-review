@@ -103,6 +103,17 @@ class InProcess(Base):
         self.assertIsNone(self.store.begin(self.q._replace(how="mod"), self.live, mod_pid=4))
         self.assertTrue(self.take())
 
+    def test_windows_drive_case_only(self):
+        d = {"root": r"C:\Work\Project"}
+        live = dict(pid=11, startedAt=12, kind="interactive", status="idle")
+        with patch.object(core.os, "name", "nt"):
+            for cwd in (r"c:\Work\Project", "c:/Work/Project"):
+                self.assertEqual(self.store.idle_client(d, dict(live, cwd=cwd)), [11, 12])
+            for cwd in (r"c:\work\Project", "C:Work/Project", None, "C:/Work/../Project"):
+                self.assertIsNone(self.store.idle_client(d, dict(live, cwd=cwd)))
+        with patch.object(core.os, "name", "posix"):
+            self.assertIsNone(self.store.idle_client(d, dict(live, cwd=r"c:\Work\Project")))
+
     def test_expired_offer_then_cli_consumes_it_once(self):
         self.ready()
         self.reserve()

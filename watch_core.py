@@ -99,6 +99,14 @@ def atomic(path, text):
         if tmp.exists(): tmp.unlink()
 
 
+def client_root(path):
+    # VS Code may report c:\ while Path.resolve() stores C:\. Directories
+    # beneath the drive can be case-sensitive, so never fold the entire path.
+    if os.name == "nt" and isinstance(path, str) and re.match(r"^[a-zA-Z]:[\\/]", path):
+        return path[0].upper() + path[1:].replace("/", "\\")
+    return path
+
+
 def alive(pid):
     """False only when the process is certainly gone."""
     if not isinstance(pid, int) or pid <= 0: return False
@@ -1400,7 +1408,7 @@ class Store:
     def idle_client(d, live):
         """An opted-in in-place resume must see exactly one identifiable, idle, local client."""
         if (not live or live.get("duplicate") or live.get("kind") != "interactive" or live.get("status") != "idle"
-                or live.get("waitingFor") or live.get("cwd") != d["root"] or type(live.get("pid")) is not int
+                or live.get("waitingFor") or client_root(live.get("cwd")) != client_root(d["root"]) or type(live.get("pid")) is not int
                 or live["pid"] <= 0 or type(live.get("startedAt")) not in (int, float) or live["startedAt"] <= 0):
             return None
         return [live["pid"], live["startedAt"]]

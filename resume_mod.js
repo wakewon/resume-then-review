@@ -3,6 +3,14 @@
 // opaque, short-lived action ID. Python checks the actual process and database.
 const COMMAND = __RTR_COMMAND__
 const INBOX = __RTR_INBOX__
+function clientRoot(path) {
+  // Match watch_core.client_root without folding case-sensitive directories.
+  if (__RTR_WINDOWS__ && typeof path === 'string' && /^[a-zA-Z]:[\\/]/.test(path)) {
+    return path[0].toUpperCase() + path.slice(1).replace(/\//g, '\\')
+  }
+  return path
+}
+
 let generation = 0
 let polling = false
 let timer
@@ -49,7 +57,7 @@ async function poll($) {
     const grant = await call($, 'take', session, id)
     if (!grant?.text) return
     task = { session, id, limit: grant.limit, marker: grant.marker }
-    const same = session === await $.session.id() && grant.root === await $.session.root()
+    const same = session === await $.session.id() && clientRoot(grant.root) === clientRoot(await $.session.root())
     const now = await $.clock.now()
     const check = await $.session.info()
     if (!same || now > grant.until || check.state?.status !== 'idle' || check.state.waitingFor || snapshot !== generation) {

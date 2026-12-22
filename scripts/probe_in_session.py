@@ -121,6 +121,8 @@ def probe(cli, folder, intervene, monitor=False):
         if reply is None:
             raise RuntimeError('Client exited before the expected result')
         at, data = reply
+        if data.get('is_error') and core.limit_message(data.get('result') or '', time.time())[2]:
+            raise RuntimeError(f'Official quota limit while waiting for {code}; check /usage before retrying')
         if not run.valid_result(data, sid) or data['result'].strip() != code or data.get('permission_denials'):
             raise RuntimeError(f'Expected a successful same-session {code} result '
                                f'(valid={run.valid_result(data, sid)}, denied={bool(data.get("permission_denials"))})')
@@ -162,7 +164,7 @@ def probe(cli, folder, intervene, monitor=False):
     if p.returncode or reader.is_alive() or results.get_nowait() is not None:
         raise RuntimeError('Unexpected extra result or shutdown error')
     print(json.dumps({'result': 'pass', 'mode': 'monitor' if monitor else 'intervene' if intervene else 'idle',
-                      'processes': 1, 'same_session': True, 'external_prompts': 1 + int(intervene),
+                      'processes': 1, 'pid': p.pid, 'same_session': True, 'external_prompts': 1 + int(intervene),
                       'results': 2, 'gap_seconds': round(elapsed, 2)}))
 
 

@@ -13,6 +13,7 @@ const repo = path.join(__dirname, '../..'), extensionPath = path.join(__dirname,
 const A = '00000000-0000-4000-8000-000000000001', B = '00000000-0000-4000-8000-000000000002';
 const GOAL = {id: 'toy', title: '小目标', goal: 'Finish it', criteria: {rows: {description: 'one row', path: 'proof.txt', exact_line: 'rows=1'}}, review_files: []};
 const LINE = 'WATCH_COMPLETE {"goal":"toy","checks":["rows"]}';
+const win = process.platform === 'win32';
 const SETUP = `
 import json, os, pathlib, sys
 sys.path.insert(0, sys.argv[1]); import test_run as t
@@ -35,9 +36,25 @@ async function world(t, {install = true} = {}) {
   w.python = await core.findPython();
   execFileSync(w.python, ['-B', '-c', SETUP, repo, w.bin, w.prefix, w.home]);
   const old = {...process.env};
-  process.env.PATH = `${w.bin}:/usr/bin:/bin`;
+  process.env.PATH = win ? [w.bin, path.dirname(w.python)].join(path.delimiter) : [w.bin, '/usr/bin', '/bin'].join(path.delimiter);
   process.env.XDG_STATE_HOME = path.join(dir, 'xdg');
   if (install) execFileSync(w.python, ['-B', path.join(repo, 'install.py'), '--prefix', w.prefix, '--home', w.home]);
+  if (win && install) {
+    // Windows cannot execute the shebang fixtures. Adapt only the disposable
+    // copy, keeping client resolution independent of any real installation.
+    fs.appendFileSync(path.join(w.prefix, 'share/session-watch/watch_run.py'), `
+import sys
+_fixture_bin = P(__file__).resolve().parents[3] / 'bin'
+def locate(name):
+    return str(_fixture_bin / name)
+_real_popen = subprocess.Popen
+def _fixture_popen(args, *a, **kw):
+    if args[0] in (locate("claude"), locate("codex")):
+        args = [sys.executable, "-X", "utf8", *args]
+    return _real_popen(args, *a, **kw)
+subprocess.Popen = _fixture_popen
+`);
+  }
   w.window = async (more = {}) => {
     const fake = make({extensionPath, folders: [w.root], settings: {prefix: w.prefix}, name: 'one', ...more});
     fake.module = load(fake.api, path.join(extensionPath, 'extension.js'));
@@ -82,7 +99,7 @@ test('installing, updating and refusing to work with an old command line part', 
   assert.ok(made.ok, made.message);
   assert.equal(one.host.state().state, 'ready');
   assert.equal(one.host.state().at.home, path.join(w.dir, 'xdg/session-watch'));        // the usual place, private
-  assert.equal(fs.statSync(one.host.state().at.home).mode & 0o777, 0o700);
+  if (!win) assert.equal(fs.statSync(one.host.state().at.home).mode & 0o777, 0o700);
   assert.equal(one.seen.status.visible, false);                                           // nothing tracked, nothing to show
   fs.writeFileSync(path.join(w.prefix, 'share/session-watch/install.json'), JSON.stringify({...one.host.state().at, version: '0.4.9'}));
   await one.host.look();
@@ -95,8 +112,9 @@ test('the page can only do what is on the list, and only inside known projects',
   for (const call of ['shell', 'dispatch', 'poll', 'judge-save', 'constructor', '__proto__', 'toString']) assert.equal((await one.page(call, {})).message, '不支持的操作。', call);
   await one.page('project-add', {root: w.root});
   fs.writeFileSync(path.join(w.dir, 'outside.txt'), 'x');
-  fs.symlinkSync(path.join(w.dir, 'outside.txt'), path.join(w.root, 'link.txt'));
-  for (const args of [{root: w.root, file: '../outside.txt'}, {root: w.root, file: 'link.txt'}, {root: w.dir, file: 'outside.txt'}]) assert.equal((await one.page('open-file', args)).ok, false);
+  if (win) fs.symlinkSync(w.dir, path.join(w.root, 'link'), 'junction');
+  else fs.symlinkSync(path.join(w.dir, 'outside.txt'), path.join(w.root, 'link.txt'));
+  for (const args of [{root: w.root, file: '../outside.txt'}, {root: w.root, file: win ? 'link/outside.txt' : 'link.txt'}, {root: w.dir, file: 'outside.txt'}]) assert.equal((await one.page('open-file', args)).ok, false);
   assert.ok((await one.page('open-file', {root: w.root, file: 'proof.txt'})).ok);
   assert.deepEqual(one.seen.documents, [path.join(w.root, 'proof.txt')]);
   one.answers.push([one.api.Uri.file(path.join(w.dir, 'outside.txt'))]);

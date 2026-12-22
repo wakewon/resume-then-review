@@ -47,6 +47,11 @@ test('versions compare by number', () => {
 
 test('folder checks do not accept look-alike neighbours', () => {
   assert.ok(core.inside('/a/b/c.txt', '/a/b') && core.inside('/a/b', '/a/b') && core.inside('/a', '/'));
+  if (process.platform === 'win32') {
+    assert.ok(core.inside('c:/Work/test.txt', 'C:\\Work'));
+    assert.ok(!core.inside('c:/Work/../other.txt', 'C:\\Work'));
+    assert.ok(!core.inside('C:\\work\\test.txt', 'C:\\Work'));
+  }
   assert.ok(!core.inside('/a/bc', '/a/b') && !core.inside('/a', '/a/b'));
 });
 

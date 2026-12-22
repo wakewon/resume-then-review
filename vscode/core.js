@@ -12,7 +12,7 @@ const secretName = 'session-watch.gateway.credential';
 const defaults = {provider: 'anthropic', base: '', auth: 'bearer', model: 'claude-haiku-5-5', max_tokens: 1024};
 const stateHome = () => path.join(process.env.XDG_STATE_HOME || path.join(home, '.local/state'), 'session-watch');       // as in install.py
 const validId = s => typeof s === 'string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(s);
-const fold = p => win ? p.toLowerCase() : p;
+const fold = p => win ? path.normalize(p).replace(/^[a-z]:/, drive => drive.toUpperCase()) : p;
 const inside = (file, dir) => fold(file) === fold(dir) || fold(file).startsWith(fold(dir.endsWith(path.sep) ? dir : dir + path.sep));
 
 class Refusal extends Error {

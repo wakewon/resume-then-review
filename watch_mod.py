@@ -12,6 +12,7 @@ OFFER_SECONDS = 15
 def render(home):
     argv = [sys.executable, "-E", "-s", "-X", "utf8", str(HERE / "watch.py"), "--home", str(home), "mod"]
     source = (HERE / "resume_mod.js").read_text(encoding="utf-8")
+    source = source.replace("__RTR_WINDOWS__", core.j(os.name == "nt"))
     return source.replace("__RTR_COMMAND__", core.j(argv)).replace("__RTR_INBOX__", core.j(str(home / "mod-inbox") + os.sep))
 
 
