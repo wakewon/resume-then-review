@@ -464,9 +464,11 @@ class Loop(Clients):
     def test_a_finished_run_with_open_goals_needs_the_user(self):
         self.limited()
         self.claude(usage={"result": self.usage_text(3, 40)}, steps=[{"hook": "Stop", "fields": {"last_assistant_message": "Half done.", "stop_hook_active": False}}, OK])
+        self.store.clock = time.time                  # the stand-in's hooks run in their own process, on real time
         self.assertEqual(run.dispatch(self.store, A, "resume")["status"], "recovered")
         needs = lambda: [a["code"] for a in run.overview(self.store)["attention"]]
         self.assertEqual(needs(), ["unfinished"])
+        self.store.clock = lambda: self.now
         self.now = time.time() + 60
         self.hook("UserPromptSubmit", prompt="go on")
         self.stop(text="Still working on it.")
