@@ -8,7 +8,8 @@ import argparse, compileall, json, os, pathlib, re, shlex, shutil, subprocess, s
 
 P = pathlib.Path
 HERE = P(__file__).resolve().parent
-FILES = ("watch_core.py", "watch_run.py", "watch_setup.py", "watch_cli.py", "judge_gateway.py", "watch.py")     # entry point last
+FILES = ("watch_core.py", "watch_run.py", "watch_setup.py", "watch_cli.py", "judge_gateway.py",
+         "watch_mod.py", "resume_mod.js", "watch.py")     # entry point last
 KEEP_BACKUPS = 3
 
 

@@ -43,6 +43,7 @@
   // ------------------------------------------------ refusals and errors
 
   const PROBLEM = {
+    'mod-unknown': '未收到原进程的完整回执，暂不补发。',
     'suspected-checkpoint': '疑似因额度提前收尾，仍有工作未完成。',
     'bad-time': '时间需要带时区，而且要在将来。', 'bad-session': '会话 ID 应为小写的完整 UUID。', 'path-form': d => `文件要用项目内的相对路径：${d.file || ''}`,
     'path-sensitive': d => `这个路径像是敏感文件，不会读取：${d.file || ''}`, 'file-kind': d => `不是普通文件，或者经过了链接：${d.file || ''}`,
@@ -199,7 +200,7 @@
   function runText(r) {
     const reason = r.reason ? problem(r.reason, r).replace(/。$/, '') : '';
     if (r.action === 'resume') {
-      const base = {claimed: '准备自动续跑', dispatching: '正在自动续跑', recovered: r.denied?.length ? '后台运行遇到权限拒绝，请核对权限' : '本次自动续跑已结束', partial: '自动续跑中途停下', failed: '自动续跑没有成功', stopped: '自动续跑已停止', uncertain: '自动续跑结果不明'}[r.status] || r.status;
+      const base = {submitted: '原进程已接收续跑并结束本轮，任务进展待核实', claimed: '准备自动续跑', dispatching: r.how === 'mod' ? '正在原进程续跑' : '正在自动续跑', recovered: r.denied?.length ? '后台运行遇到权限拒绝，请核对权限' : '本次自动续跑已结束', partial: '自动续跑中途停下', failed: '自动续跑没有成功', stopped: '自动续跑已停止', uncertain: '自动续跑结果不明'}[r.status] || r.status;
       const notice = r.how === 'idle' ? (r.status === 'dispatching' ? '，请勿在原窗口发消息' : r.status === 'recovered' ? '，重新打开原会话查看进展' : '') : '';
       return base + notice + (reason && r.status !== 'stopped' ? '：' + reason : '') + (r.denied?.length ? `（没有权限而跳过：${r.denied.join('、')}）` : '');
     }
@@ -289,6 +290,7 @@
   const EVENT = {
     checkpoint: '阶段总结预检',
     enroll: '登记目标', SessionStart: '会话开始', UserPromptSubmit: '收到新消息', Stop: '回复结束', StopFailure: '回复中断', SessionEnd: '会话关闭', Interrupt: '你中断了回复', Notification: '官方额度通知', PostToolBatch: '发送收尾提醒或目标说明',
+    'mod-started': '原进程已开始新一轮', 'mod-blocked': '已拦截过期或重复的续跑请求',
     'claim-released': '上次准备中断，已释放名额', 'progress-by-list': '官方列表显示会话已在工作',
     'claim-resume': '准备自动续跑', 'dispatch-resume': '开始自动续跑', 'result-resume': '自动续跑结束', 'claim-review': '准备审阅', 'dispatch-review': '开始审阅', 'result-review': '审阅结束', forked: '在副本中继续',
     'limit-signal': '官方额度信号', 'arm-reset-from-official-display': '填写重置时间', job: '外部作业', confirmed: '你确认结论成立', accepted: '你认定目标完成', retry: '重新送审', closed: '标记为已关闭', 'closed-by-list': '官方列表显示已关闭', disabled: '停止跟踪', monitor: '监控开关',
@@ -296,7 +298,8 @@
   };
   function eventText(e, name = id => id) {
     const d = e.detail || {}, more = [];
-    if (d.watcher) more.push('监控器启动的 CLI');
+    if (d.mod || d.how === 'mod') more.push('原进程 Mod');
+    else if (d.watcher) more.push('监控器启动的 CLI');
     else if (d.client === 'claude-vscode') more.push('VS Code 客户端');
     else if (d.client) more.push(d.client);
     if (e.event === 'Notification') more.push(({quota_auto_resume_fired: '官方尝试续跑', quota_auto_resume_stale: '等待按回车', quota_auto_resume_disabled: '官方停止等待'})[d.type] || '额度通知');

@@ -231,6 +231,7 @@ def parser():
     command("usage", "read plan usage from Claude Code now")
     command("limits", "show or change limits").add_argument("change", nargs="*", metavar="NAME=NUMBER")
     command("doctor", "check clients, sign-in, hooks and isolation")
+    command("mod-install", "install the local Claude Code Mod for opted-in idle sessions")
     command("purge", "delete old review material").add_argument("--days", type=int, default=30)
     command("new-id", "a fresh session id")
     command("rpc", "JSON interface for the VS Code extension")
@@ -240,6 +241,11 @@ def parser():
 
 
 def main(argv=None):
+    args = argv or sys.argv[1:]
+    if len(args) == 6 and args[0] == "--home" and args[2] == "mod":
+        import watch_mod
+        emit(watch_mod.receive(core.Store(args[1]), *args[3:]))
+        return 0
     if (argv or sys.argv[1:])[2:3] == ["rpc"]: return rpc((argv or sys.argv[1:])[1])      # skips building the full parser
     a = parser().parse_args(argv)
     if a.cmd == "new-id": print(uuid.uuid4()); return 0
@@ -253,6 +259,10 @@ def main(argv=None):
             emit({"provider": judge.provider, "fixture": True, "label": gateway.classify(judge, gateway.SMOKE)})
             return 0
     st = core.Store(a.home)
+    if a.cmd == "mod-install":
+        import watch_mod
+        emit(watch_mod.install(st))
+        return 0
     if a.cmd in ("tick", "watch", "dispatch") or (a.cmd == "run-owned" and a.headless): graceful()
     if a.cmd == "status":
         view = show(st)

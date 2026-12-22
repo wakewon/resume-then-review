@@ -2,6 +2,8 @@
 
 在要运行 Claude Code 的 Windows 电脑上安装 Git、Python 3.10 或更新版本和 VS Code。打开 PowerShell，确认能运行 `git`、`py -3` 或 `python`、`code`。使用普通用户账户，在虚拟环境外操作。
 
+更新后如需原进程优先续写，请用安装好的 CLI 执行 `session-watch mod-install`，并在新会话核对 `rtr-resume@skills-dir` 的加载状态。既有会话空闲时可用 `/reload-plugins`。用隔离脚本的 `--live --monitor` 模式检查 PID 匹配及提交回执，这会消耗真实模型额度。详见[原会话如何继续](local-resume.md)。不要使用已有研究会话做模拟测试。
+
 ## 已有旧克隆，第一次更新
 
 以下命令适用于还没有安装脚本的克隆。先在仓库里用 `git remote -v` 核对远端。默认用 `origin`，如果该克隆使用 `NAS`，把第二行变量的值改为 `NAS`。将下面整段复制到 PowerShell 中运行。

@@ -43,6 +43,9 @@ test('a successful process with denied tools calls for a decision, not a complet
 });
 
 test('distinguish suspected checkpoints, approvals, native attempts and late GUI prompts', () => {
+  assert.match(T.runText({action: 'resume', status: 'submitted', how: 'mod'}), /原进程.*待核实/);
+  assert.match(T.runText({action: 'resume', status: 'uncertain', how: 'mod', reason: 'mod-unknown'}), /暂不补发/);
+  assert.match(T.eventText({event: 'UserPromptSubmit', detail: {client: 'claude-vscode', mod: true}}), /原进程 Mod/);
   const show = incident => T.limitText(session({incident, goals: [goal('quota')]}));
   assert.match(show({cause: 'suspected'}), /疑似.*未完成.*不自动续跑/);
   assert.match(show({cause: 'suspected', needs_input: true}), /待确认/);

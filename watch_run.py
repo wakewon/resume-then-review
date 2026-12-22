@@ -370,6 +370,10 @@ def resume(store, s, live=True, *, automatic=False):
     q, why = store.claim(s, "resume", agents=listing, automatic=automatic)
     if why: return why
     d = q.context
+    if q.how == "idle":
+        import watch_mod
+        delivered = watch_mod.offer(store, q)
+        if delivered: return delivered
     fresh = agents()
     store.reap(fresh)  # remember even a short native continuation observed only by this check
     worker = store.begin(q, fresh, require_listing=automatic)

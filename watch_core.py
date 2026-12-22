@@ -24,6 +24,8 @@ LIMIT_GOAL = {"id": "limits", "title": "仅监控额度", "goal": "只跟踪会�
 LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z")
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@\[\]-]{0,127}\Z")
 MARK = "WATCH_COMPLETE"
+MOD_BLOCK = object()
+MOD_TAG = re.compile(r"\[rtr-([0-9a-f]{32})\]\s*$")
 PICK = re.compile(r"^\s*WATCH_PICK ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\s*$", re.M)
 
 MAX_IN, MAX_FILE, MAX_BUNDLE, MAX_FINAL = 16_000_000, 1_000_000, 5_000_000, 100_000
@@ -894,6 +896,21 @@ class Store:
             t = self.clock()
             if e != "PostToolBatch": self._heard(c, s, x, t, client)
             v, d = self._get(c, s)
+            tag = MOD_TAG.search(x["prompt"]) if e == "UserPromptSubmit" and isinstance(x.get("prompt"), str) else None
+            # Last guard inside the original process, after the handoff. Only
+            # our tagged continuation can be blocked, never a person's input.
+            mod = False
+            if tag and "The user set up this automatic continuation" in x["prompt"]:
+                row = c.execute("select status,body from actions where sid=? and id=?", (s, tag[1])).fetchone()
+                if row and (body := json.loads(row["body"])).get("how") == "mod":
+                    if (not d or d.get("in_process") != tag[1] or not d["enabled"] or d["mode"] != "managed"
+                            or d["permissions"] != "project" or d["model"] or d["when_open"] != "idle" or d["jobs"] or not d["external"]
+                            or not self._monitored(d, "resume", None, t) or d.get("mod_intervened")
+                            or row["status"] != "dispatching" or body.get("stop") or t > body["dispatched"] + 15
+                            or x.get("permission_mode") in ("bypassPermissions", "dontAsk")):
+                        self._event(c, s, "mod-blocked", t, {"id": tag[1]})
+                        return MOD_BLOCK
+                    mod = True
             if d is None or not d["enabled"]: return None
             # Evidence reads run outside the write lock. A later prompt, failure or stop wins.
             if e == "Stop" and turn != d.get("turn", 0): return None
@@ -903,9 +920,14 @@ class Store:
                 if cp:
                     cp.pop("excerpt", None)
                     cp["state"] = "stale"
+            if mod: d["mod_accepted"] = True
+            if d.get("in_process") and (e in ("UserPromptSubmit", "Interrupt", "Stop", "StopFailure", "SessionStart", "SessionEnd")
+                                        or e == "Notification" and x.get("notification_type") in QUOTA):
+                d["mod_intervened"] = True
             if e in ("UserPromptSubmit", "Stop", "StopFailure", "Interrupt", *TOOL_EVENTS):
                 d["turn"] = d.get("turn", 0) + 1
             detail, say = self._apply(c, s, d, x, e, t, owner, stops)
+            if e == "Stop" and d.get("in_process"): d["mod_stop"] = True
             title = x.get("session_title")
             if isinstance(title, str) and title and not d["named"]: d["title"] = title[:200]
             if e != "PostToolBatch" or say:
@@ -915,6 +937,7 @@ class Store:
             if detail is not None:
                 if e in ("SessionStart", "UserPromptSubmit", "Stop", "StopFailure", "SessionEnd", "Notification"):
                     detail["watcher"] = bool(owner and owner == d["lease"])
+                    if mod: detail["mod"] = True
                     if client in ("claude-vscode", "cli", "sdk-cli", "claude-desktop"): detail["client"] = client
                 self._event(c, s, e, t, detail)
             return say
@@ -1007,7 +1030,9 @@ class Store:
             d.update(host="open", phase="active")
             if d["agent"]: d["agent"]["missing"] = None
             for g in d["goals"].values(): suspend(g)
-            if e == "UserPromptSubmit" and not owned: d["resumes"] = 0
+            if e == "UserPromptSubmit" and not owned and not d.get("in_process"):
+                d["resumes"] = 0
+                d.pop("mod_veto", None)
             if inc and e == "PostToolUse":
                 inc["progress"] = True
                 if inc["native_seen"]: d["recovery"] = {"status": "native-tool", "at": t}
@@ -1100,9 +1125,9 @@ class Store:
                 if state == "pending":
                     inc["checkpoint"]["excerpt"] = excerpt or text[:1200]
             return {"reported_limit": report, "suspected_checkpoint": not report, "needs_input": blocked}
-        if decision:
+        if decision or d.get("mod_veto"):
             for r in stops.values():
-                if r["candidate"]: r.update(candidate=None, note={"code": "decision"})
+                if r["candidate"]: r.update(candidate=None, note={"code": "decision" if decision else "run-failed"})
         accepted = [k for k, r in stops.items() if r["candidate"]]
         notes = {}
         for label, r in stops.items():
@@ -1416,7 +1441,7 @@ class Store:
         if d["conflict"]: return gate("conflict")
         if d["jobs"]: return gate("jobs")
         if not d["external"]: return gate("external")
-        if d["lease"]: return gate("owner")
+        if d["lease"] or d.get("in_process"): return gate("owner")
         i = d["incident"]
         if not i: return gate("no-incident")
         if attempted(i): return gate("native")
@@ -1515,15 +1540,28 @@ class Store:
             self._event(c, s, "claim-" + action, t, {"id": q.id, "goal": goal})
             return q, None
 
-    def begin(self, q, agents=None, *, require_listing=False):
+    def begin(self, q, agents=None, *, require_listing=False, mod_pid=None):
         """Check again after slow preflight. Returns the session that will do the work, or None."""
         with self.tx() as c:
             v, d = self._get(c, q.session)
             t = self.clock()
             g = d["goals"].get(q.goal) if d and q.goal else None
-            row = c.execute("select body from actions where id=? and status='claimed'", (q.id,)).fetchone()
+            row = c.execute("select body from actions where id=? and sid=? and action=? and bucket=? and status='claimed'",
+                            (q.id, q.session, q.action, q.bucket)).fetchone()
             if not row: return None
             body = json.loads(row["body"])
+            if mod_pid is not None:
+                offer = body.get("offer") or {}
+                if (q.action != "resume" or q.how != "mod" or body["how"] != "idle" or not d
+                        or not offer or offer["version"] != v or t > offer["until"]
+                        or not alive(body["pid"]) or mod_pid != offer["client"][0]
+                        or self.idle_client(d, (agents or {}).get(q.session)) != offer["client"]
+                        or not self._monitored(d, "resume", None, t)
+                        or d["permissions"] != "project" or d["model"] or d["when_open"] != "idle"
+                        or not d["incident"] or d["incident"]["id"] != q.bucket):
+                    return None
+                body.update(how="mod", client_pid=mod_pid)
+            elif q.how == "mod": return None
             if q.action == "resume":
                 ok = (d and v == q.version and not self.resume_gate(d, q.session, t, agents)
                       and (q.how == "resume") == (self.presence(d, q.session, agents) == "closed"))
@@ -1539,6 +1577,14 @@ class Store:
             if q.action == "resume":
                 d["resumes"] += 1
                 if q.how == "fork": worker = body["child"] = self._fork(c, q, d, t)
+                elif q.how == "mod":
+                    # The interactive client owns this process, never give it a CLI lease or kill its PID.
+                    for g in d["goals"].values(): suspend(g)
+                    d.pop("mod_veto", None)
+                    d.pop("mod_intervened", None)
+                    d.pop("mod_stop", None)
+                    d.pop("mod_accepted", None)
+                    d.update(in_process=q.id, pending_result=True, incident=None, signals={}, phase="active", host="open")
                 else:
                     for g in d["goals"].values(): suspend(g)
                     d.update(lease=q.id, pids=[os.getpid()], host="open", phase="active", pending_result=True, incident=None, signals={},
@@ -1548,6 +1594,67 @@ class Store:
                 raise Problem("claimed", "already claimed; not retried")
             self._event(c, q.session, "dispatch-" + q.action, t, {"id": q.id, "goal": q.goal, "how": q.how})
             return worker
+
+    def offer_mod(self, q, until):
+        """One revocable offer. Only begin() can consume it, for the CLI or the Mod."""
+        with self.tx() as c:
+            v, d = self._get(c, q.session)
+            if (not d or q.version != v or q.how != "idle" or d["permissions"] != "project" or d["model"]
+                    or not self._monitored(d, "resume", None, self.clock())): return False
+            row = c.execute("select body from actions where id=? and status='claimed'", (q.id,)).fetchone()
+            if not row: return False
+            body = json.loads(row["body"])
+            body["offer"] = {"version": v, "client": d["agent"]["idle"]["client"], "until": until}
+            c.execute("update actions set body=? where id=?", (j(body), q.id))
+            return True
+
+    def mod_report(self, s, token, pid, outcome):
+        with self.tx() as c:
+            t = self.clock()
+            row = c.execute("select body,status from actions where id=? and sid=? and action='resume'", (token, s)).fetchone()
+            if not row: return False
+            body = json.loads(row["body"])
+            if (body.get("offer") or {}).get("client", [None])[0] != pid: return False
+            if outcome == "decline" and row["status"] == "claimed":
+                c.execute("update actions set status='stopped',body=? where id=?", (j(body | {"how": "mod", "ended": t}), token))
+                self._event(c, s, "result-resume", t, {"id": token, "status": "stopped", "how": "mod"})
+                return True
+            if row["status"] != "dispatching" or body["how"] != "mod": return False
+            if outcome == "started":
+                if body.get("started"): return False
+                c.execute("update actions set body=? where id=?", (j(body | {"started": t}), token))
+                self._event(c, s, "mod-started", t, {"id": token})
+                return True
+            return self._end_mod(c, s, token, body, outcome, t)
+
+    def _end_mod(self, c, s, token, body, outcome, t):
+        v, d = self._get(c, s)
+        if not d or d.get("in_process") != token: return False
+        if outcome == "ended":
+            if body.get("stop"): outcome = "cancelled"
+            elif d["incident"]: outcome = "limited"
+            elif not body.get("started") or not d.get("mod_accepted") or not d.get("mod_stop"): outcome = "unknown"
+        status, reason = {"ended": ("submitted", None), "limited": ("partial", "limited"),
+                          "denied": ("partial", "permission-denied"), "capped": ("partial", "max-turns"),
+                          "refused": ("failed", "no-turn"), "cancelled": ("stopped", "stopped"),
+                          "unknown": ("uncertain", "mod-unknown")}[outcome]
+        d.pop("in_process")
+        d.pop("mod_intervened", None)
+        d.pop("mod_stop", None)
+        d.pop("mod_accepted", None)
+        d["pending_result"] = False
+        if status != "submitted":
+            d["mod_veto"] = True
+            if d["phase"] == "active": d["phase"] = "error"
+        for g in d["goals"].values():
+            if not g["candidate"] or g["candidate"]["suspended"]: continue
+            if status == "submitted": g["completed"] = True
+            else: suspend(g)
+        self._save(c, s, v, d)
+        c.execute("update actions set status=?,body=? where id=?", (status, j(body | {"ended": t, "reason": reason}), token))
+        self._event(c, s, "result-resume", t, {"id": token, "status": status, "how": "mod"})
+        with contextlib.suppress(OSError): (self.home / "mod-inbox" / ("stop-" + token)).unlink()
+        return True
 
     def _fork(self, c, q, d, t):
         """Move the open goals to a copy of the conversation, so an open panel and our run never write to one session."""
@@ -1583,7 +1690,10 @@ class Store:
         with self.tx() as c:
             row = c.execute("select body from actions where id=? and status='dispatching'", (action,)).fetchone()
             if not row: raise Problem("not-running", "this step is not running")
-            c.execute("update actions set body=? where id=?", (j(json.loads(row["body"]) | {"stop": True}), action))
+            body = json.loads(row["body"])
+            if body.get("how") == "mod":
+                atomic(private(self.home / "mod-inbox") / ("stop-" + action), "stop")
+            c.execute("update actions set body=? where id=?", (j(body | {"stop": True}), action))
         return {"stopping": action}
 
     def stopping(self, action):
@@ -1628,7 +1738,7 @@ class Store:
         token = new_id()
         def change(d, t):
             if d["mode"] != "managed" or not d["enabled"] or not active_goals(d, t): raise Problem("not-managed", "not eligible for a managed launch")
-            if d["lease"] or d["conflict"]: raise Problem("owner", "another run still owns this session")
+            if d["lease"] or d.get("in_process") or d["conflict"]: raise Problem("owner", "another run still owns this session")
             if d["host"] == "open": raise Problem("open", "the session appears to be open elsewhere")
             if d["incident"]: raise Problem("quota", "a usage limit is unresolved; wait for the reset or continue by hand")
             for g in d["goals"].values(): suspend(g)
@@ -1688,6 +1798,11 @@ class Store:
             t = self.clock()
             for row in c.execute("select id,sid,ts,body from actions where status in ('claimed','dispatching')").fetchall():
                 body = json.loads(row["body"])
+                if body.get("how") == "mod":
+                    timeout = 10800 if body.get("started") else 60
+                    if t - row["ts"] >= timeout or not alive(body.get("client_pid")):
+                        self._end_mod(c, row["sid"], row["id"], body, "unknown", t)
+                    continue
                 if t - row["ts"] < 60 or alive(body.get("pid")): continue
                 if "dispatched" not in body:
                     c.execute("delete from actions where id=?", (row["id"],))

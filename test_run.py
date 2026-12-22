@@ -664,6 +664,9 @@ class Hooks(Clients):
 
     def repo(self):
         self.git(self.root, "init", "-q")
+        # Test the repository's own exclude handling even when the developer's
+        # global ignore file already covers .claude/settings.local.json.
+        self.git(self.root, "config", "--local", "core.excludesFile", os.devnull)
         self.git(self.root, "add", "proof.txt")
         self.git(self.root, "commit", "-qm", "x")
         (self.root / "sub" / "deep").mkdir(parents=True)

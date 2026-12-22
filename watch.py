@@ -19,7 +19,9 @@ def hook(argv):
         event = x.get("hook_event_name") if isinstance(x, dict) else None
         client = os.environ.get("CLAUDE_CODE_ENTRYPOINT", "")
         say = core.Store(home, timeout=3).hook(x, os.environ.get("WATCH_OWNER"), client if re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", client) else None)
-        if say: print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": say}}))
+        if say is core.MOD_BLOCK:
+            print(json.dumps({"decision": "block", "reason": "Resume Then Review cancelled its duplicate or stale continuation."}))
+        elif say: print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": say}}))
     except Exception as ex:
         try: core.log_hook_error(home, ex, event)
         except Exception: pass
