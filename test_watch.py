@@ -385,6 +385,76 @@ class Tracking(Base):
 
 
 class Quota(Base):
+    def test_near_limit_checkpoint_vetoes_done_and_cannot_arm_itself(self):
+        self.enroll(mode="managed")
+        msg = "当前用量快到上限，我先清点成果。\n已完成：核对目标。\n剩余任务：生成报告。"
+        self.stop(text=msg + "\n" + w.marker(goal()))
+        self.assertEqual(self.d()["incident"]["cause"], "suspected")
+        self.assertFalse(self.g()["completed"])
+        self.assertIsNone(self.g()["candidate"])
+        self.hook("SessionEnd")
+        self.reading(five=100)
+        self.now += 3600 + w.GRACE
+        self.reading()
+        self.assertEqual((self.why("resume"), self.why()), ("no-reset", "quota"))
+        with self.problem("no-incident"): self.store.arm(A, "5h", self.now + 60)
+        self.hook("UserPromptSubmit")
+        self.stop(goal())
+        self.assertTrue(self.g()["completed"])
+        self.assertIsNone(self.d()["incident"])
+
+    def test_near_limit_needs_a_checkpoint_and_unfinished_work(self):
+        msg = "当前用量快到上限，我先停在这里。剩余任务：测试。"
+        self.assertTrue(w.suspected_checkpoint(msg))
+        self.assertTrue(w.suspected_checkpoint("**本周额度接近上限**\n阶段总结\n下一步是检查。"))
+        for line in ("当前用量快到上限。", "当前用量快到上限，我先停在这里。", "当前用量快到上限。剩余任务：测试。",
+                     "当前用量快到上限。阶段总结，下一步我继续工作。", "示例：\n" + msg,
+                     "> " + msg, "~~~\n" + msg + "\n~~~", "如果" + msg, "已完成：测试。剩余任务：报告。"):
+            self.assertFalse(w.suspected_checkpoint(line), line)
+
+    def test_later_formal_limit_preserves_pending_decisions(self):
+        for s, ask in ((A, "是否要推送？"), (B, "")):
+            self.enroll(s, mode="managed")
+            self.stop(s=s, text="当前用量快到上限，我先停在这里。剩余任务：检查。" + ask)
+            self.limit(s)
+            self.hook("SessionEnd", s)
+            self.assertEqual(self.d(s)["incident"]["cause"], "limit")
+        self.now = self.d()["incident"]["reset_at"] + w.GRACE
+        self.reading()
+        self.assertEqual(self.why("resume", s=A), "busy")
+        self.assertEqual(self.why("resume", s=B), "ready")
+
+    def test_late_notifications_preserve_provenance_without_creating_a_stop(self):
+        self.enroll(mode="managed")
+        self.store.hook({"session_id": A, "hook_event_name": "Notification", "notification_type": "quota_auto_resume_fired",
+                         "message": "private text"}, client="claude-vscode")
+        self.assertEqual(self.store.history(A)[-1]["detail"], {"type": "quota_auto_resume_fired", "unmatched": True,
+                                                             "watcher": False, "client": "claude-vscode"})
+        self.assertEqual(self.why("resume"), "no-incident")
+        self.hook("Notification", notification_type="idle_prompt")
+        self.assertEqual(self.store.history(A)[-1]["detail"]["type"], "quota_auto_resume_fired")
+
+    def test_late_checkpoint_preserves_official_stop_and_blocks_approval(self):
+        self.enroll(mode="managed")
+        self.limit()
+        self.stop(text="本次用量已到上限，我先停在这里。是否推送？")
+        self.hook("SessionEnd")
+        self.now = self.d()["incident"]["reset_at"] + w.GRACE
+        self.reading()
+        self.assertEqual(self.d()["incident"]["cause"], "limit")
+        self.assertEqual(self.why("resume"), "busy")
+
+    def test_stale_after_sleep_cannot_be_turned_into_an_automatic_launch(self):
+        self.closed()
+        self.now = self.d()["incident"]["reset_at"] + 3600
+        self.hook("Notification", notification_type="quota_auto_resume_stale")
+        self.reading()
+        self.assertEqual(self.why("resume"), "native-off")
+        with self.problem("no-incident"): self.store.arm(A, "5h", self.now + 60)
+        self.hook("UserPromptSubmit")
+        self.stop(goal())
+        self.assertTrue(self.g()["completed"])
+
     def test_reported_quota_overrides_done_but_needs_two_readings(self):
         self.enroll(mode="managed")
         self.stop(text="本次用量已到上限，我先停在这里。\n" + w.marker(goal()))
@@ -580,7 +650,7 @@ class Quota(Base):
         self.assertEqual(self.why("resume"), "native")
         self.stop(text="moved on")
         self.assertIsNone(self.d()["incident"])
-        self.assertEqual(self.d()["recovery"]["status"], "native-progress")
+        self.assertEqual(self.d()["recovery"]["status"], "native-turn-ended")
 
     def test_native_wait_switched_off(self):
         self.enroll(mode="managed")

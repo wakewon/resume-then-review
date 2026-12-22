@@ -389,17 +389,34 @@ DECISION = re.compile(r"等(?:待)?你.{0,12}(?:确认|决定|批准)|请(?:你)
                       r"waiting for (?:your |user )?(?:input|approval|confirmation)|need your (?:approval|decision)|[?？]\s*$", re.I)
 
 
-def reported_limit(text):
-    if not isinstance(text, str): return False
+def _reply_lines(text):
+    if not isinstance(text, str): return
     fence, example = False, False
     for raw in text.splitlines():
         line = raw.strip()
         if line.startswith(("```", "~~~")):
             fence = not fence
         elif line and not fence:
-            if not example and LIMIT_REPORT.match(line.strip("*_ ")): return True
+            if not example and not line.startswith(">"): yield line.strip("*_ ")
             example = bool(re.search(r"(?:示例|例如|举例|引文|引用|如下|example|quote)[：:]\s*$", line, re.I))
-    return False
+
+
+def reported_limit(text):
+    return any(LIMIT_REPORT.match(line) for line in _reply_lines(text))
+
+
+NEAR_LIMIT = re.compile(r"^(?:(?:本次|当前|你的|您的|本周|这次|这轮|5\s*小时|五小时)(?:的)?)?(?:用量|额度|配额)"
+                        r"(?:(?:快(?:要)?|即将|马上(?:就)?)达?到(?:了)?|(?:已)?接近)上限")
+
+
+def suspected_checkpoint(text):
+    """A near-limit warning is not a stop. Require a handoff and specific unfinished work."""
+    lines = list(_reply_lines(text))
+    if not any(NEAR_LIMIT.match(line) for line in lines): return False
+    body = "\n".join(lines)
+    if re.search(r"(?:我(?:会|将|仍|还|先|现在)?|正在|仍在|接下来|现在|马上)继续(?:工作|执行|跑|做|处理|写|检查|计算)", body): return False
+    return bool(re.search(r"先停|停在这里|到此为止|先收尾|暂停|阶段(?:性)?(?:总结|小结)|清点(?:一下)?成果|已完成[：:]|交接", body)
+                and re.search(r"剩余(?:工作|任务|步骤|事项|部分|待办|[：:])|尚未完成|未完成[：:]|待办|下一步|还需(?:要)?|待继续", body))
 
 
 def needs_decision(text):
@@ -489,6 +506,11 @@ def set_options(d, options):
     for key, value in options.items():
         if key not in checks or not checks[key](value): raise Problem("bad-option", "invalid session option", field=key)
         d[key] = value
+
+
+def attempted(inc):
+    """Enough evidence to veto a duplicate launch, even without proof of progress."""
+    return inc["native_seen"] or inc["manual_attempt"] or inc["progress"] or inc.get("activity_seen", False)
 
 
 def new_incident(t, cause="limit", **known):
@@ -844,7 +866,11 @@ class Store:
                 d["heard"] = t
                 if client and not (d.get("idle_owner") and owner == d["lease"]): d["client"] = client
             if j(d) != before: self._save(c, s, v, d)
-            if detail is not None: self._event(c, s, e, t, detail)
+            if detail is not None:
+                if e in ("SessionStart", "UserPromptSubmit", "Stop", "StopFailure", "SessionEnd", "Notification"):
+                    detail["watcher"] = bool(owner and owner == d["lease"])
+                    if client in ("claude-vscode", "cli", "sdk-cli", "claude-desktop"): detail["client"] = client
+                self._event(c, s, e, t, detail)
             return say
 
     def _heard(self, c, s, x, t, client):
@@ -909,13 +935,16 @@ class Store:
 
         if e == "Notification":
             kind = x.get("notification_type")
-            if kind not in QUOTA or not inc: return None, None
+            if kind not in QUOTA: return None, None
+            # A delayed GUI continuation may arrive after a background attempt ended.
+            # Keep the notification for attribution without manufacturing a new stop.
+            if not inc: return {"type": kind, "unmatched": True}, None
             inc["native"] = kind
             if kind == "quota_auto_resume_fired":
                 inc["native_seen"] = True
                 d.update(phase="active", recovery={"status": "native-attempt", "at": t})
             elif kind == "quota_auto_resume_stale":
-                inc["reset_observed"] = t
+                inc.update(reset_observed=t, auto_blocked=True, confirmed=None)
                 d["recovery"] = {"status": "native-waiting", "at": t}
             else:
                 # Claude Code gave up waiting, so its earlier reset time no longer counts as permission.
@@ -935,7 +964,7 @@ class Store:
             if e == "UserPromptSubmit" and not owned: d["resumes"] = 0
             if inc and e == "PostToolUse":
                 inc["progress"] = True
-                if inc["native_seen"]: d["recovery"] = {"status": "native-progress", "at": t}
+                if inc["native_seen"]: d["recovery"] = {"status": "native-tool", "at": t}
             elif inc and not inc["native_seen"]: inc["manual_attempt"] = True
         elif e == "Interrupt":
             for g in d["goals"].values(): suspend(g)
@@ -976,8 +1005,9 @@ class Store:
             d.update(phase="error", incident=None)
             return {"error": error[:40]}
         d["phase"] = "quota"
-        if inc is None or inc["cause"] != "limit" or inc["native_seen"] or inc["manual_attempt"] or inc["progress"]:
-            inc = d["incident"] = new_incident(t)       # the last thing known is a stop, whoever restarted it before
+        if inc is None or inc["cause"] != "limit" or attempted(inc):
+            blocked = bool(inc and inc.get("needs_input") and not attempted(inc))
+            inc = d["incident"] = new_incident(t, needs_input=blocked)
         kind, at, text = limit_message(x.get("last_assistant_message"), t)
         if text: inc["text"] = text
         if at: self._set_reset(inc, kind, at, "message")
@@ -989,16 +1019,22 @@ class Store:
 
     def _stop(self, c, d, stops, t, x):
         inc = d["incident"]
-        if inc and not (inc["native_seen"] or inc["manual_attempt"] or inc["progress"]):
-            return {"ignored": "stopped-at-limit"}
-        if inc and inc["native_seen"]: d["recovery"] = {"status": "native-progress", "at": t}
-        d.update(incident=None, signals={}, phase="idle", waiting=None)
         text = x.get("last_assistant_message")
         text = text if isinstance(text, str) else ""
         decision = needs_decision(text)
         blocked = bool(decision or x.get("background_tasks") or x.get("session_crons"))
-        if reported_limit(text):
+        if inc and not attempted(inc):
+            # A trailing checkpoint must never clear an earlier StopFailure or erase a pending approval.
+            if blocked: inc["needs_input"] = True
+            return {"ignored": "stopped-at-limit", "needs_input": bool(inc.get("needs_input"))}
+        if inc and inc["native_seen"]: d["recovery"] = {"status": "native-turn-ended", "at": t}
+        d.update(incident=None, signals={}, phase="idle", waiting=None)
+        reported = reported_limit(text)
+        if reported or suspected_checkpoint(text):
             for g in active_goals(d, t).values(): suspend(g)
+            if not reported:
+                d.update(phase="quota", incident=new_incident(t, "suspected", source="reply", needs_input=blocked, auto_blocked=True))
+                return {"suspected_checkpoint": True, "needs_input": blocked}
             d.update(phase="quota", incident=new_incident(t, "reported", source="reply", needs_input=blocked))
             return {"reported_limit": True, "needs_input": blocked}
         if decision:
@@ -1124,7 +1160,7 @@ class Store:
     def _confirm(self, d, windows, t):
         """Let a fresh reading settle an open limit: a later reset time, or the go-ahead."""
         inc = d["incident"]
-        if not inc or inc["native_seen"] or inc["manual_attempt"] or inc["progress"] or inc["auto_blocked"]: return False
+        if not inc or attempted(inc) or inc["auto_blocked"]: return False
         if inc["cause"] == "reported" and not inc["reset_at"]:
             if inc.get("checked"): return False
             if t - inc["seen"] > 900:
@@ -1162,7 +1198,8 @@ class Store:
     def arm(self, s, kind, reset):
         def change(d, t):
             inc = d["incident"]
-            if not inc or inc["progress"] or inc["manual_attempt"] or inc["native_seen"]: raise Problem("no-incident", "no unresolved quota incident to arm")
+            if not inc or attempted(inc) or inc["cause"] == "suspected" or inc["native"] == "quota_auto_resume_stale":
+                raise Problem("no-incident", "no eligible quota incident to arm")
             if inc.get("needs_input"): raise Problem("busy", "this checkpoint is waiting for the user or background work")
             if not t <= reset <= t + 9 * 86400 or reset < inc["seen"]: raise Problem("bad-time", "reset time must be future and after incident")
             self._set_reset(inc, {"5h": "five_hour", "weekly": "seven_day"}.get(kind, kind), reset, "user")
@@ -1306,9 +1343,10 @@ class Store:
         if d["lease"]: return gate("owner")
         i = d["incident"]
         if not i: return gate("no-incident")
-        if i["native_seen"] or i["manual_attempt"] or i["progress"]: return gate("native")
+        if attempted(i): return gate("native")
         if i.get("needs_input"): return gate("busy")
-        if i["auto_blocked"]: return gate("native-off")
+        if i["cause"] == "suspected": return gate("no-reset")
+        if i["auto_blocked"] or i["native"] == "quota_auto_resume_stale": return gate("native-off")
         reset = i["reset_at"] or i["reset_observed"]
         if not reset: return gate("no-reset")
         if t < reset + GRACE: return gate("grace", reset + GRACE)
@@ -1591,11 +1629,11 @@ class Store:
                     changed = True
                 if live:
                     inc = d["incident"]
-                    if (inc and inc["reset_at"] and t >= inc["reset_at"] and not (inc["progress"] or inc["manual_attempt"] or inc["native_seen"])
+                    if (inc and inc["reset_at"] and t >= inc["reset_at"] and not attempted(inc)
                             and not d["lease"] and live.get("status") == "busy"):
                         # The client can resume even if its Notification hook wasn't installed at startup.
-                        inc["progress"] = True
-                        d.update(phase="active", recovery={"status": "native-progress", "at": t})
+                        inc["activity_seen"] = True
+                        d.update(phase="active", recovery={"status": "activity-observed", "at": t})
                         self._event(c, s, "progress-by-list", t, {})
                         changed = True
                     if not d["agent"]: d["agent"], changed = {"since": t, "missing": None}, True

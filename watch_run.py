@@ -130,7 +130,7 @@ def usage_due(usage, limits, sessions, t):
     for d in sessions:
         if not d["enabled"] or not core.active_goals(d, t): continue
         inc = d["incident"]
-        if inc and not (inc["native_seen"] or inc["manual_attempt"] or inc["progress"] or inc["auto_blocked"]):
+        if inc and not (core.attempted(inc) or inc["auto_blocked"]):
             reset = inc["reset_at"] or inc["reset_observed"]
             if reset is None and not inc["confirmed"] and not inc.get("checked"): return "limited"
             if reset and t >= reset + GRACE and not inc["confirmed"]: return "reset"
@@ -298,8 +298,10 @@ def run_claude(store, s, token, argv, cwd, text, seconds, stopping=None, stderr=
         if not store.get(s)[1]["incident"]: store.hook({"hook_event_name": "StopFailure", "session_id": s, "error": "rate_limit"}, token)
         return False, facts | {"reason": "paid"}
     if ended: return False, facts | {"reason": ended}
+    stop = (store.get(s)[1]["incident"] or {}).get("cause")
+    if stop == "suspected": return False, facts | {"reason": "suspected-checkpoint"}
     if code == 0 and valid_result(r, s):
-        if (store.get(s)[1]["incident"] or {}).get("cause") == "reported":
+        if stop == "reported":
             return False, facts | {"reason": "limited"}
         # The client can finish a turn successfully after skipping required
         # work. Keep any such completion out of unattended review.
@@ -613,11 +615,13 @@ def attention(d, view, t, readable=True):
     out, inc, goals = [], d["incident"], view["goals"]
     def add(code, **k): out.append({"code": code, "session": view["session"]} | k)
     if not d["enabled"]: return out
-    if inc and goals and not d["lease"] and not (inc["native_seen"] or inc["manual_attempt"] or inc["progress"]):
+    if inc and goals and not d["lease"] and not core.attempted(inc):
         why, reset = view["resume"]["code"], inc["reset_at"] or inc["reset_observed"]
         if inc.get("needs_input"): add("checkpoint-input")
-        elif inc["cause"] == "reported" and not reset: add("reported-limit")
+        elif inc["native"] == "quota_auto_resume_stale": add("native-waiting")
+        elif inc["cause"] == "suspected": add("suspected-checkpoint")
         elif inc["auto_blocked"]: add("native-stopped")
+        elif inc["cause"] == "reported" and not reset: add("reported-limit")
         elif not reset and why == "no-reset" and t - inc["seen"] > 900: add("reset-unknown")
         elif reset and t >= reset + GRACE and not inc["confirmed"] and not readable: add("usage-unknown")
         elif reset and t >= reset + (core.NATIVE_FIRST if view["presence"] in ("idle", "busy") else GRACE) and inc["confirmed"] and why not in (
@@ -669,6 +673,8 @@ def overview(store, listing=None, me=None):
                      "jobs": sorted(d["jobs"]), "resume": resume_gate,
                      "incident": d["incident"] and {k: d["incident"][k] for k in ("id", "seen", "cause", "kind", "reset_at", "source", "text", "native", "confirmed")},
                      "goals": [], "runs": actions.get(s, [])[:12]}
+            if d["incident"]:
+                view["incident"].update(needs_input=bool(d["incident"].get("needs_input")), attempted=core.attempted(d["incident"]))
             # Older runs recorded a successful process as recovered even if some
             # calls were denied. Surface the unresolved decision without rewriting history.
             last_resume = next((r for r in view["runs"] if r["action"] == "resume"), None)

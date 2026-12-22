@@ -42,6 +42,17 @@ test('a successful process with denied tools calls for a decision, not a complet
   assert.match(message, /暂不自动重试/);
 });
 
+test('distinguish suspected checkpoints, approvals, native attempts and late GUI prompts', () => {
+  const show = incident => T.limitText(session({incident, goals: [goal('quota')]}));
+  assert.match(show({cause: 'suspected'}), /疑似.*未完成.*不自动续跑/);
+  assert.match(show({cause: 'suspected', needs_input: true}), /待确认/);
+  assert.match(show({cause: 'limit', native: 'quota_auto_resume_stale'}), /按回车/);
+  assert.match(show({cause: 'limit', attempted: true}), /暂不重复启动.*待核实/);
+  assert.match(T.eventText({event: 'UserPromptSubmit', detail: {client: 'claude-vscode', watcher: false}}), /VS Code 客户端/);
+  assert.match(T.eventText({event: 'UserPromptSubmit', detail: {watcher: true}}), /监控器启动的 CLI/);
+  assert.match(T.eventText({event: 'Notification', detail: {type: 'quota_auto_resume_fired'}}), /官方尝试续跑/);
+});
+
 test('notes about completions', () => {
   for (const code of [...found(/"code": "([a-z-]+)"/g).filter(c => !['done', 'gateway', 'database', 'hooks', 'login'].includes(c)), 'marker-none', 'marker-broken', 'criterion', 'file-missing', 'bundle-large']) {
     chinese(T.noteText({code, check: 'c', file: 'f', missing: ['a'], extra: ['b']}), code);

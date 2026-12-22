@@ -140,6 +140,19 @@ class Resume(Clients):
         self.assertEqual(run.overview(self.store)["attention"][0]["code"], "reported-limit")
         self.assertFalse(self.g()["completed"])
 
+    def test_suspected_checkpoint_remains_unconfirmed_after_successful_process(self):
+        self.limited()
+        self.reading()
+        msg = "当前用量快到上限，我先停在这里。下一步是核对文件。"
+        self.claude(steps=[{"hook": "Stop", "fields": {"last_assistant_message": msg, "stop_hook_active": False,
+                                                      "background_tasks": [], "session_crons": []}}, OK | {"result": msg}])
+        result = run.dispatch(self.store, A, "resume")
+        self.assertEqual((result["status"], result["reason"]), ("partial", "suspected-checkpoint"))
+        self.assertEqual(run.overview(self.store)["attention"][0]["code"], "suspected-checkpoint")
+        events = [x["detail"] for x in self.store.history(A) if x["event"] == "Stop"]
+        self.assertTrue(events[-1]["watcher"])
+        self.assertNotIn(msg, str(events))
+
     def test_success(self):
         self.limited(permissions="edit")
         self.claude(usage={"result": self.usage_text(3, 40)}, steps=[{"file": "proof.txt", "data": "rows=1\n"},
@@ -607,6 +620,16 @@ class Loop(Clients):
         self.assertEqual(run.overview(self.store, live)["attention"][0]["why"], "open")
         self.store.reap({A: {"status": "busy"}})
         self.assertEqual(run.overview(self.store, live)["attention"], [])
+        self.assertEqual(self.d()["recovery"]["status"], "activity-observed")
+        self.assertFalse(self.d()["incident"]["progress"])
+        self.assertEqual(self.why("resume", agents=live), "native")
+
+    def test_native_waiting_asks_for_enter_after_long_sleep(self):
+        self.enroll(mode="managed")
+        self.limit()
+        self.now = self.d()["incident"]["reset_at"] + 3600
+        self.hook("Notification", notification_type="quota_auto_resume_stale")
+        self.assertEqual(run.overview(self.store)["attention"][0]["code"], "native-waiting")
 
     def test_terminal_loop(self):
         self.finished(rules={"monitor": False})

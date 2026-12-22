@@ -43,6 +43,7 @@
   // ------------------------------------------------ refusals and errors
 
   const PROBLEM = {
+    'suspected-checkpoint': '疑似因额度提前收尾，仍有工作未完成。',
     'bad-time': '时间需要带时区，而且要在将来。', 'bad-session': '会话 ID 应为小写的完整 UUID。', 'path-form': d => `文件要用项目内的相对路径：${d.file || ''}`,
     'path-sensitive': d => `这个路径像是敏感文件，不会读取：${d.file || ''}`, 'file-kind': d => `不是普通文件，或者经过了链接：${d.file || ''}`,
     'file-missing': d => `文件还不存在：${d.file || ''}`, 'file-unreadable': d => `文件读不了：${d.file || ''}`, 'file-large': d => `文件超过 1 MB：${d.file || ''}`,
@@ -122,7 +123,11 @@
     if (g.finished) return `${last?.verdict === 'complete' ? '已通过审阅' : '由你确认完成'} · ${clock(g.finished, now)}`;
     if (!g.enabled || !x.enabled) return '已停止跟踪';
     if (x.runs.some(r => r.goal === g.id && r.action === 'review' && ['claimed', 'dispatching'].includes(r.status))) return '正在审阅';
-    if (!g.monitor && code === 'quota') return '额度用完，监控已暂停，不会自动继续';
+    if (code === 'quota' && x.incident?.attempted) return '已检测到活动，暂不重复启动';
+    if (code === 'quota' && x.incident?.needs_input) return '待确认事项或后台任务，暂不续跑';
+    if (code === 'quota' && x.incident?.cause === 'suspected') return '阶段总结中还有未完成工作，待核对';
+    if (code === 'quota' && x.incident?.native === 'quota_auto_resume_stale') return '请在原会话按回车确认';
+    if (!g.monitor && code === 'quota') return '监控已暂停，不会自动继续';
     if (!g.monitor && ['ready', 'close', 'quiet', 'idle-unknown', 'again', 'budget', 'running', 'cooldown'].includes(code)) return '已完成，监控已暂停，不会送审';
     switch (code) {
       case 'tracking': return !g.monitor ? '监控已暂停' : x.needs ? '等待你处理，不会续跑' : x.presence === 'busy' ? '工作中，不会重复启动' : '未收到额度中断，不会续跑';
@@ -167,12 +172,16 @@
     if (running(x)) return x.waiting ? `自动续跑正在原地等${windowName(x.waiting.kind)}恢复，约 ${clock(x.waiting.until, now)}` : '';
     const i = x.incident, g = x.resume;
     if (!i) return '';
+    if (i.attempted || g.code === 'native') return '已检测到续跑尝试或会话活动，暂不重复启动，任务进展待核实';
+    if (i.needs_input) return '工作未完成，还有待确认事项或后台任务，暂不续跑';
+    if (i.native === 'quota_auto_resume_stale') return '重置时电脑处于睡眠状态，Claude Code 正等待你在原会话按回车';
+    if (i.cause === 'suspected') return '疑似因额度提前收尾，仍有工作未完成，暂不自动续跑';
     const auto = x.goals.some(y => y.monitor && !y.completed), until = clock(g.until, now);
     const what = i.cause === 'reported' && !i.reset_at ? '回复提到额度中断，工作未完成' : i.kind === 'transient' ? '遇到临时限流' : i.cause === 'wrapup' ? `${windowName(i.kind)}快用完，已先收尾` : `${windowName(i.kind)}用完`;
     const reset = i.reset_at && i.kind !== 'transient' ? (i.reset_at > now ? `，${clock(i.reset_at, now)} 重置` : i.confirmed ? '，已确认恢复' : '，重置时间已到，尚未确认') : '';
     const say = {
       tracking: '，仅监控额度，不送审',
-      native: '，已经继续过了', open: '，会话还开着，请在原窗口继续', observe: '，恢复后提醒你', 'native-off': '，Claude Code 已停止等待', 'no-reset': '，还没有可靠的重置时间', 'goals-done': '，目标都已完成，不需要继续',
+      open: '，会话还开着，请在原窗口继续', observe: '，恢复后提醒你', 'native-off': '，Claude Code 已停止等待', 'no-reset': '，还没有可靠的重置时间', 'goals-done': '，目标都已完成，不需要继续',
       'resume-cap': '，连续自动续跑次数用完了', external: '，等你确认外部作业的情况', jobs: '，等外部作业结束', deadline: '，有效期已过', conflict: '，另一个窗口也用了这个会话', claimed: '，上次自动续跑没有成功',
     }[g.code];
     if (say) return what + reset + say;
@@ -188,7 +197,7 @@
   function runText(r) {
     const reason = r.reason ? problem(r.reason, r).replace(/。$/, '') : '';
     if (r.action === 'resume') {
-      const base = {claimed: '准备自动续跑', dispatching: '正在自动续跑', recovered: r.denied?.length ? '已恢复，仍需核对权限' : '本次自动续跑已结束', partial: '自动续跑中途停下', failed: '自动续跑没有成功', stopped: '自动续跑已停止', uncertain: '自动续跑结果不明'}[r.status] || r.status;
+      const base = {claimed: '准备自动续跑', dispatching: '正在自动续跑', recovered: r.denied?.length ? '后台运行遇到权限拒绝，请核对权限' : '本次自动续跑已结束', partial: '自动续跑中途停下', failed: '自动续跑没有成功', stopped: '自动续跑已停止', uncertain: '自动续跑结果不明'}[r.status] || r.status;
       const notice = r.how === 'idle' ? (r.status === 'dispatching' ? '，请勿在原窗口发消息' : r.status === 'recovered' ? '，重新打开原会话查看进展' : '') : '';
       return base + notice + (reason && r.status !== 'stopped' ? '：' + reason : '') + (r.denied?.length ? `（没有权限而跳过：${r.denied.join('、')}）` : '');
     }
@@ -211,13 +220,15 @@
       case 'continue': return [DUE[a.why] || '额度恢复了，可以继续这个会话。', [proceed, ...(a.why === 'open' ? [['以后改为在副本中自动继续', 'fork']] : []), ...(a.why === 'external' ? [['没有外部作业，或都已登记', 'external']] : [])]];
       case 'usage-unknown': return ['无法确认额度恢复，已暂停续跑。', [['读取额度', 'usage'], go]];
       case 'reported-limit': return ['回复提到额度中断，工作未完成。尚无官方额度读数佐证，暂不续跑。', [['读取额度', 'usage'], go]];
-      case 'checkpoint-input': return ['额度中断的回复中还有待确认事项或后台任务，请先在原会话核对。', [go]];
+      case 'suspected-checkpoint': return ['疑似因额度提前收尾，工作未完成。尚无明确的限额事件，不自动续跑。', [go]];
+      case 'native-waiting': return ['重置时电脑长时间休眠。请在原会话按回车确认，监控器不会代为继续。', [go]];
+      case 'checkpoint-input': return ['工作未完成，还有待确认事项或后台任务，请先在原会话核对。', [go]];
       case 'native-stopped': return ['Claude Code 停止了等待，需要你确认下一次重置时间。', [['填写重置时间', 'arm'], go]];
       case 'reset-unknown': return ['遇到额度上限，但没拿到重置时间。', [['读取额度', 'usage'], ['填写重置时间', 'arm']]];
       case 'waiting': {
         if (a.needs === 'permission review') {
           const names = x?.runs.find(r => r.action === 'resume')?.denied?.join('、');
-          return [`已恢复会话，部分操作未获权限${names ? '（' + names + '）' : ''}。请重新打开原会话核对，暂不自动重试。`, [go]];
+          return [`后台续跑遇到权限拒绝${names ? '（' + names + '）' : ''}。请重新打开原会话核对，暂不自动重试。`, [go]];
         }
         return [`会话在等你${NEEDS[a.needs] || '处理'}。`, [go]];
       }
@@ -281,6 +292,11 @@
   };
   function eventText(e, name = id => id) {
     const d = e.detail || {}, more = [];
+    if (d.watcher) more.push('监控器启动的 CLI');
+    else if (d.client === 'claude-vscode') more.push('VS Code 客户端');
+    else if (d.client) more.push(d.client);
+    if (e.event === 'Notification') more.push(({quota_auto_resume_fired: '官方尝试续跑', quota_auto_resume_stale: '等待按回车', quota_auto_resume_disabled: '官方停止等待'})[d.type] || '额度通知');
+    if (d.suspected_checkpoint) more.push('疑似因额度提前收尾');
     if (e.event === 'StopFailure') more.push(d.error === 'rate_limit' ? windowName(d.kind) + '用完' : d.error);
     if (d.goals && !Array.isArray(d.goals)) for (const [id, code] of Object.entries(d.goals)) more.push(name(id) + '：' + (code === 'accepted' ? '已完成' : noteText({code})));
     if (d.goal) more.push(name(d.goal));
