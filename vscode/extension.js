@@ -18,6 +18,21 @@ const titleOf = x => x.title || '会话 ' + x.session.slice(0, 8);
 const cancelled = () => Object.assign(new Error('已取消。'), {code: 'cancelled'});
 const ask2 = async (message, detail, button) => { if (await window.showWarningMessage(message, {modal: true, detail}, button) !== button) throw cancelled(); };
 
+// Match watch_setup.OURS so the preview only shows commands that the installer actually replaces.
+const watchHook = /(?<![\p{L}\p{N}_.-])watch\.py['"]?\s+['"]?--home['"]?\s.+?\s['"]?hook['"]?(?:\s|$)/u;
+function hookPreview(raw) {
+  if (!raw?.trim()) return '';
+  const hooks = Object.create(null);
+  for (const [event, groups] of Object.entries(JSON.parse(raw).hooks || {})) {
+    for (const group of groups) {
+      const own = (group.hooks || []).filter(h => typeof h?.command === 'string' && watchHook.test(h.command))
+        .map(({type, command, timeout, shell}) => ({type, command, timeout, shell}));
+      if (own.length) (hooks[event] ||= []).push({matcher: group.matcher, hooks: own});
+    }
+  }
+  return Object.keys(hooks).length ? JSON.stringify({hooks}, null, 2) : '';
+}
+
 async function activate(context) {
   const me = crypto.randomUUID();
   const log = window.createOutputChannel(NAME, {log: true});
@@ -106,9 +121,10 @@ async function activate(context) {
       if (tasks.has(k)) continue;
       tasks.add(k);
       const goal = view.sessions.find(x => x.session === item.session)?.goals.find(g => g.id === item.goal);
+      const config = goal?.judge && view.judge;
       const done = () => { if (tasks.delete(k) && !disposed) void fresh(); };
       log.info(`${item.action} ${item.session.slice(0, 8)} ${item.goal || ''}`);
-      (async () => core.dispatch(at, item, goal?.judge && view.judge ? await credential(view.judge) : undefined, done))().catch(e => { log.error(e.message); done(); });
+      (async () => core.dispatch(at, item, config ? await credential(config) : undefined, done, config))().catch(e => { log.error(e.message); done(); });
     }
   }
 
@@ -160,7 +176,9 @@ async function activate(context) {
   // ------------------------------------------------ handing over to the official apps
 
   async function openClaude(session, prompt = '') {
-    const x = view?.sessions.find(y => y.session === session) || {session, root: folders()[0]?.root || core.home, presence: 'unknown'};
+    const x = view?.sessions.find(y => y.session === session);
+    if (!x || !core.validId(session)) throw new core.Refusal('untracked');
+    checkRoot(x.root);
     if (prompt) await env.clipboard.writeText(prompt);
     const copied = prompt ? '要发送的内容已复制，粘贴后发送即可。' : '';
     if (['busy', 'idle'].includes(x.presence) && x.client && !/vscode/.test(x.client)) {
@@ -226,6 +244,24 @@ async function activate(context) {
 
   // ------------------------------------------------ what the page may ask for
 
+  // Paths in page messages must come from this window, the local project list or a native picker.
+  const selected = new Set();
+  const rooted = new Set(['sessions', 'goals', 'goal-save', 'goal-delete', 'goal-check', 'enroll', 'project-add', 'project-drop', 'hooks-plan', 'hooks-apply']);
+  function checkRoot(root, allowMissing = false) {
+    const known = selected.has(root) || folders().some(f => f.root === root) || view?.projects.some(p => p.root === root);
+    if (!known || typeof root !== 'string' || !path.isAbsolute(root)) throw new Error('请先在本窗口选择这个项目文件夹。');
+    if (!allowMissing && (path.relative(fs.realpathSync(root), root) || !fs.statSync(root).isDirectory())) throw new Error('项目路径已变化，请重新选择。');
+  }
+  function localPath(uri) {
+    if (uri.scheme !== 'file') throw new Error('请选择本机的文件或文件夹。');
+    return fs.realpathSync(uri.fsPath);
+  }
+
+  // The page must present a preview from this host for the exact operation, destination and contents.
+  const previewKey = crypto.randomBytes(32);
+  const previewId = (root, remove, plan) => crypto.createHmac('sha256', previewKey)
+    .update(JSON.stringify([root, !!remove, plan.file, plan.expect, plan.after])).digest('hex');
+
   async function consent() {
     if (context.globalState.get('consent') === 1) return;
     await ask2('开启自动步骤前请确认', '• 额度恢复后，会用你已登录的官方 Claude Code 在后台继续「自动续跑」的会话；目标完成后，会用官方 Codex 做一次只读审阅。\n'
@@ -238,14 +274,37 @@ async function activate(context) {
   const before = {
     monitor: a => a.on && consent(),
     enroll: a => a.rules?.monitor && consent(),
-    retry: a => a.allow_flagged && ask2('仍然送审？', '审阅材料里有像密钥的内容，它会随材料发送给 Codex。请先确认那只是示例或已经失效。', '仍然送审'),
+    async retry(a) {
+      if (a.allow_flagged) await ask2('仍然送审？', '审阅材料里有像密钥的内容，它会随材料发送给 Codex。请先确认那只是示例或已经失效。', '仍然送审');
+      await consent();   // retry also turns monitoring back on
+    },
+    async limits({changes}) {
+      if (changes?.paid_usage === 1) await ask2('允许自动续跑使用付费额度？', '套餐额度用完后，后台任务可能产生额外费用。', '允许付费额度');
+      if (changes?.broad_read === 1) await ask2('放宽审阅读取范围？', '无法隔离审阅包时，Codex 也可能读取包以外的文件。', '允许扩大读取范围');
+    },
     disable: a => !a.goal && ask2('停止跟踪这个会话？', '自动步骤会停止，已有记录保留。会话本身不受影响，之后可以重新添加。', '停止跟踪'),
     forget: () => ask2('删除这个会话的记录？', '会删除跟踪记录、审阅包和审阅意见，不能恢复。Claude Code 里的会话和项目文件不受影响。', '删除记录'),
-    purge: a => ask2(`删除 ${a.days} 天前的审阅材料？`, '会删除旧的审阅包、审阅意见和运行日志，不能恢复。每次审阅的结论仍会保留。', '删除'),
+    purge({days}) {
+      if (!Number.isSafeInteger(days) || days < 1) throw new Error('请填写有效的保留天数。');
+      return ask2(`删除 ${days} 天前的审阅材料？`, '会删除旧的审阅包、审阅意见和运行日志，不能恢复。每次审阅的结论仍会保留。', '删除');
+    },
   };
   async function op(name, args) {
     if (!pass.has(name)) throw new Error('不支持的操作。');
-    if (state === 'ready') await before[name]?.(args);
+    if (state !== 'ready') return ask(name, args);
+    if (rooted.has(name)) checkRoot(args.root, name === 'project-drop');
+    if (name === 'rules' && Object.hasOwn(args.changes || {}, 'monitor')) throw new Error('请通过监控开关开启或暂停自动步骤。');
+    if (name === 'hooks-plan' || name === 'hooks-apply') {
+      const {root, remove = false} = args;
+      if (typeof remove !== 'boolean') throw new Error('请重新查看 Hook 改动。');
+      const plan = await ask('hooks-plan', {root, remove});
+      const expect = previewId(root, remove, plan);
+      if (name === 'hooks-plan') return {...plan, expect, before: hookPreview(plan.before), after: hookPreview(plan.after)};
+      if (args.expect !== expect) throw new core.Refusal('settings-changed');
+      if (!core.inside(plan.file, root)) await ask2('将修改项目目录以外的设置', plan.file, '确认修改');
+      return ask('hooks-apply', {root, remove, expect: plan.expect});
+    }
+    await before[name]?.(args);
     return ask(name, args);
   }
 
@@ -254,30 +313,40 @@ async function activate(context) {
     'page-error': ({message}) => log.error('page: ' + String(message).slice(0, 1000)),
     look: () => fresh(),
     async batch({items}) {                    // several changes, one look at the end; says which ones failed
+      if (!Array.isArray(items)) throw new Error('批量操作格式无效。');
       const failed = [];
       for (const [i, x] of items.entries()) {
-        try { await op(x.op, x.args); } catch (e) { if (e.code === 'cancelled') throw e; failed.push({i, message: e.message}); }
+        try {
+          if (!['monitor', 'enroll', 'configure'].includes(x?.op)) throw new Error('不支持的批量操作。');
+          await op(x.op, x.args);
+        } catch (e) { if (e.code === 'cancelled') throw e; failed.push({i, message: e.message}); }
       }
       await fresh();
       return failed;
     },
     async 'pick-folder'() {
+      const source = panel;
       const hit = await window.showOpenDialog({canSelectFiles: false, canSelectFolders: true, openLabel: '选择项目'});
-      if (!hit) throw cancelled();
-      return real(hit[0].fsPath);
+      if (!hit || panel !== source) throw cancelled();
+      const root = localPath(hit[0]);
+      selected.add(root);
+      return root;
     },
     async 'pick-files'({root, many}) {
+      checkRoot(root);
       const hits = await window.showOpenDialog({defaultUri: Uri.file(root), canSelectMany: !!many, openLabel: '选择文件'});
       if (!hits) throw cancelled();
       return hits.map(u => {
-        const file = real(u.fsPath);
+        const file = localPath(u);
         if (!core.inside(file, root)) throw new Error('只能选择项目文件夹里的文件。');
         return path.relative(root, file).split(path.sep).join('/');
       });
     },
     async 'goal-import'({root}) {
+      checkRoot(root);
       const hit = await window.showOpenDialog({defaultUri: Uri.file(root), filters: {'目标文件': ['json']}, openLabel: '导入目标'});
       if (!hit) throw cancelled();
+      if (hit[0].scheme !== 'file') throw new Error('请选择本机的目标文件。');
       return ask('goal-load', {file: hit[0].fsPath});
     },
     async 'pick-code'() {
@@ -288,6 +357,7 @@ async function activate(context) {
     async terminal({session, prompt}) {
       const x = view.sessions.find(y => y.session === session);
       if (!x || !text.unstarted(x)) throw new Error('这个会话已经开始过了，请从 Claude Code 里打开它。');
+      checkRoot(x.root);
       const args = core.argv(at, 'run-owned', session, '--new', ...(prompt ? ['--prompt', prompt] : []));
       window.createTerminal({name: 'Claude · ' + titleOf(x), cwd: x.root, shellPath: at.python, shellArgs: args, iconPath: new ThemeIcon('eye')}).show();
     },
@@ -298,11 +368,16 @@ async function activate(context) {
     rework: ({action}) => rework(action),
     copy: ({value}) => env.clipboard.writeText(String(value).slice(0, 20000)),
     async 'open-file'({root, file}) {
-      const full = real(path.resolve(root, file));
-      if (!view.projects.some(p => p.root === root) || !core.inside(full, root)) throw new Error('只能打开项目里的文件。');
+      checkRoot(root);
+      if (typeof file !== 'string' || path.isAbsolute(file) || file.split(/[\\/]/).includes('..')) throw new Error('只能打开项目里的文件。');
+      const full = fs.realpathSync(path.resolve(root, file));
+      if (!core.inside(full, root) || !fs.statSync(full).isFile()) throw new Error('只能打开项目里的文件。');
       await window.showTextDocument(Uri.file(full), {preview: true, viewColumn: vscode.ViewColumn.Beside});
     },
-    'open-folder': ({root}) => commands.executeCommand('vscode.openFolder', Uri.file(root), {forceNewWindow: true}),
+    'open-folder': ({root}) => {
+      checkRoot(root);
+      return commands.executeCommand('vscode.openFolder', Uri.file(root), {forceNewWindow: true});
+    },
     async install() {
       if (!bundled.folder) throw new Error('扩展包里缺少命令行部分，请重新安装扩展。');
       const x = await core.install(bundled.folder, prefix(), at);
@@ -331,9 +406,9 @@ async function activate(context) {
     },
   };
 
-  async function handle(message) {
+  async function handle(message, source) {
     const {call, args = {}, seq} = message || {};
-    if (typeof call !== 'string' || typeof seq !== 'number' || !args || typeof args !== 'object') return;
+    if (panel !== source || typeof call !== 'string' || typeof seq !== 'number' || !args || typeof args !== 'object') return;
     let answer;
     try {
       let value;
@@ -344,7 +419,7 @@ async function activate(context) {
       }
       answer = {ok: true, value};
     } catch (e) { answer = {ok: false, code: e.code || 'error', message: e.message, detail: e.detail}; }
-    panel?.webview.postMessage({reply: seq, ...answer});
+    if (panel === source) source.webview.postMessage({reply: seq, ...answer});
   }
 
   // ------------------------------------------------ page, sidebar and status bar
@@ -409,8 +484,8 @@ async function activate(context) {
     const media = Uri.joinPath(context.extensionUri, 'media');
     const page = panel = window.createWebviewPanel('sessionWatch.dashboard', NAME, vscode.ViewColumn.Active, {enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [media]});
     page.iconPath = Uri.joinPath(media, 'watch.svg');
-    page.onDidDispose(() => { if (panel === page) panel = undefined; });
-    page.webview.onDidReceiveMessage(async m => { await handle(m); if (m?.call === 'ready') show(); });
+    page.onDidDispose(() => { if (panel === page) { panel = undefined; selected.clear(); } });
+    page.webview.onDidReceiveMessage(async m => { await handle(m, page); if (panel === page && m?.call === 'ready') show(); });
     page.onDidChangeViewState(e => { if (e.webviewPanel.visible) void look(); });
     const link = file => page.webview.asWebviewUri(Uri.joinPath(media, file)).toString();
     page.webview.html = (await fs.promises.readFile(Uri.joinPath(media, 'index.html').fsPath, 'utf8')).replaceAll('{{nonce}}', crypto.randomBytes(18).toString('base64'))

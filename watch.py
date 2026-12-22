@@ -26,6 +26,9 @@ def hook(argv):
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        if sys.stdout: sys.stdout.reconfigure(encoding="utf-8")
+        if sys.stderr: sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     if sys.argv[1:2] == ["--home"] and sys.argv[3:4] == ["hook"]: hook(sys.argv[1:])
     else:
         from watch_cli import entry

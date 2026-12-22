@@ -1,6 +1,6 @@
 # 合规与可靠性依据
 
-核对日期：2026-12-22。官方页面会更新，启用前请以当时的原文为准。这里不是法律意见。
+于 2026-12-23 核对。官方页面会更新，启用前请以当时的原文为准。这里不是法律意见。
 
 ## 官方写明的内容，和工具的做法
 
@@ -8,12 +8,12 @@
 
 | 官方内容 | 工具的做法 |
 |---|---|
-| 订阅登录供订阅用户正常使用 Claude Code 和 Anthropic 自己的应用。第三方不能在自己的产品里提供 Claude.ai 登录，不能替用户转发请求，也不能收集、保存或经手登录凭据（[法律与合规](https://code.claude.com/docs/en/legal-and-compliance)） | 不提供登录，不读取令牌、钥匙串或 Cookie。登录状态只看官方命令 `claude auth status` 返回的「是否已登录」 |
-| 最终用户可以用自己的订阅登录未经修改的 Claude Code。开发产品或服务应当用 API 密钥（同上） | 只启动你安装的官方程序，不修改它。工具只供你在自己的电脑上用，不对外提供服务 |
+| 在产品或服务中运行 Claude Code，须按适用的商业条款处理，保留原程序及内置认证方式，不得代付、转售或中转最终用户的用量（[法律与合规](https://code.claude.com/docs/en/legal-and-compliance)） | 不提供登录，不读取令牌、钥匙串或 Cookie。登录状态只看官方命令 `claude auth status` 返回的「是否已登录」 |
+| 最终用户通过自己的凭据登录，官方列出了订阅、API 密钥和第三方推理服务商等方式（同上） | 只启动你安装的官方程序，不修改它。工具只供你在自己的电脑上用，不对外提供服务 |
 | 「Claude Code」等名称不能用作自己产品的名称，可以用文字说明产品会运行 Claude Code（同上） | 产品名不含 Claude Code 和 Codex，只在说明文字里提到 |
 | 套餐额度按普通个人使用设定（同上） | 每天自动续跑默认 4 次，同一时间只有一个，间隔至少 10 分钟 |
-| 不能用机器人、脚本等自动方式访问服务，除非使用 API 密钥，或者 Anthropic 另外明确允许。也不能绕过系统或保护措施（[消费者条款](https://www.anthropic.com/legal/consumer-terms)第 3 节，2025-10-08 生效） | 只用官方文档写明的入口，见下一行。等额度正常重置再继续，不换账号、不改登录方式、不用跳过权限检查的模式 |
-| [`claude -p` 和 `--resume`](https://code.claude.com/docs/en/headless)、[等额度重置后重试的环境变量](https://code.claude.com/docs/en/errors)都有官方文档。用套餐登录时，`claude -p` 计入同一份订阅额度（[帮助中心](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)，2026-10-30 版） | 续跑用 `claude -p --resume`，途中等额度用官方的重试环境变量 |
+| 不能用机器人、脚本等自动方式访问服务，除非使用 API 密钥，或者 Anthropic 另外明确允许。也不能绕过系统或保护措施（[消费者条款](https://www.anthropic.com/legal/consumer-terms)第 3 节） | 只用官方文档写明的入口，见下一行。等额度正常重置再继续，不换账号、不改登录方式、不用跳过权限检查的模式 |
+| [`claude -p` 和 `--resume`](https://code.claude.com/docs/en/headless)、[等额度重置后重试的环境变量](https://code.claude.com/docs/en/errors)都有官方文档。用套餐登录时，`claude -p` 计入同一份订阅额度（[帮助中心](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)） | 续跑用 `claude -p --resume`，途中等额度用官方的重试环境变量 |
 | 读取会话状态的官方方式是 [`claude agents --json`](https://code.claude.com/docs/en/agent-view) 和 [Hook](https://code.claude.com/docs/en/hooks) | 只用这两种，不读会话记录文件，不注入编辑器内部 |
 
 ### OpenAI
@@ -26,9 +26,9 @@
 
 ## 没有定论的地方
 
-条款没有说明，无人值守、到点自动继续自己的会话，算不算「普通个人使用」，也没有说本机运行的个人工具算不算「产品或服务」。Claude Code 自己提供了额度重置后自动继续，说明这种用途本身是被认可的，但不等于外部工具也得到了许可。
+条款没有说明，无人值守、到点自动继续自己的会话，算不算「普通个人使用」，也没有说本机运行的个人工具算不算「产品或服务」。不能据此推断 Claude Code 内置的自动继续功能也为所有外部调度方式提供授权。
 
-2026 年初，Anthropic 限制了借用订阅令牌的第三方客户端（[The Register](https://www.theregister.com/2026/02/20/anthropic_clarifies_ban_third_party_claude_access)、[VentureBeat](https://venturebeat.com/ai/anthropic-cracks-down-on-unauthorized-claude-usage-by-third-party-harnesses/)）。这个工具不属于那一类，它不接触令牌，请求全部由官方程序发出。
+2026 年初，Anthropic 限制了借用订阅令牌的第三方客户端（[The Register](https://www.theregister.com/2026/02/20/anthropic_clarifies_ban_third_party_claude_access)、[VentureBeat](https://venturebeat.com/ai/anthropic-cracks-down-on-unauthorized-claude-usage-by-third-party-harnesses/)）。本工具通过用户安装的官方程序进行续跑和审阅。可选的预检网关使用单独配置的凭据。
 
 所以工具的处理是：
 
@@ -39,14 +39,14 @@
 想更稳妥，可以这样用：
 
 - 把会话设为「只提醒」。额度恢复后通知你，由你自己继续，工具不会替你向 Claude 发请求
-- 需要长期无人值守，或者要给别人用，改用 API 密钥
+- 需要长期无人值守或对外提供服务时，先核对适用的协议、认证方式和计费规则
 - 公司或团队账号先问清楚内部规定，以及能不能把项目内容发给 Codex
 
 ## 已知的可靠性问题
 
 | 情况 | 工具的处理 |
 |---|---|
-| VS Code 面板在一些版本里不触发 Hook，用户报告过多次，官方没有修复说明（[#49851](https://github.com/anthropics/claude-code/issues/49851)、[#77480](https://github.com/anthropics/claude-code/issues/77480)、[#92652](https://github.com/anthropics/claude-code/issues/92652)） | 同时看官方的会话列表。会话在工作却 10 分钟没有事件时提醒你。没有收到完成事件就不会送审 |
+| VS Code 面板在一些版本里不触发 Hook，有用户报告过此问题（[#49851](https://github.com/anthropics/claude-code/issues/49851)、[#77480](https://github.com/anthropics/claude-code/issues/77480)、[#92652](https://github.com/anthropics/claude-code/issues/92652)） | 同时看官方的会话列表。会话在工作却 10 分钟没有事件时提醒你。没有收到完成事件就不会送审 |
 | `claude -p` 的输出里，额度事件可能插进另一行中间（[#49640](https://github.com/anthropics/claude-code/issues/49640)） | 坏掉的行直接跳过，不影响其余内容 |
 | `claude -p` 可能返回成功但内容为空（[#38673](https://github.com/anthropics/claude-code/issues/38673)） | 要求同一会话、正常退出、至少一轮、回复不为空，才算成功 |
 | 停止提示里的重置时间是取整过的文字，电脑刚从睡眠恢复时，网络和登录也可能还没准备好 | 重置 3 分钟后再向官方读一次额度，确认恢复才开始 |

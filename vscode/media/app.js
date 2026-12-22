@@ -27,6 +27,8 @@ function h(tag, props, ...kids) {
 // Make the old tree look like the new one in place, so focus, scrolling, half-typed text and open sections survive an update.
 function morph(a, b) {
   if (a.nodeType === 3) { if (a.data !== b.data) a.data = b.data; return; }
+  // Moving a new option out of the detached tree changes b.value.
+  const value = a.tagName === 'SELECT' ? b.value : undefined;
   for (const {name} of [...a.attributes]) if (!b.hasAttribute(name) && !(name === 'open' && a.tagName === 'DETAILS')) a.removeAttribute(name);
   for (const {name, value} of b.attributes) if (a.getAttribute(name) !== value && !(name === 'open' && a.tagName === 'DETAILS')) a.setAttribute(name, value);
   for (const e of HANDLERS) if (a[e] !== b[e]) a[e] = b[e];
@@ -40,7 +42,8 @@ function morph(a, b) {
     morph(have, want);
   }
   while (at) { const next = at.nextSibling; at.remove(); at = next; }
-  if ('value' in b && ['INPUT', 'SELECT', 'TEXTAREA'].includes(a.tagName) && a !== document.activeElement && a.value !== b.value) a.value = b.value;
+  if (a.tagName === 'SELECT' && a.value !== value) a.value = value;
+  if (['INPUT', 'TEXTAREA'].includes(a.tagName) && a !== document.activeElement && a.value !== b.value) a.value = b.value;
   if (a.tagName === 'INPUT' && a.checked !== b.checked) a.checked = b.checked;
 }
 
@@ -62,7 +65,7 @@ const ICON = {
 
 const S = {
   tab: 'home', host: null, busy: new Set(), open: new Set(), find: '', only: 'all', history: {}, forms: {}, confirm: null,
-  add: null, lib: null, doctor: null, limits: null, gateway: null,
+  add: null, lib: null, doctor: null, limits: null, gateway: null, pending: null,
 };
 const RULES = {review: 'cli', idle: 600, hours: 168, require_close: false, judge: false, allow_background: false, gui_thread: ''};
 const OPTIONS = {mode: 'managed', permissions: 'edit', when_open: 'notify', model: '', max_turns: 30, announce: true, wrapup: true, external: false};
@@ -88,6 +91,7 @@ addEventListener('message', ({data: m}) => {
     if (m.ok) w?.resolve(m.value); else w?.reject(Object.assign(new Error(m.message), {code: m.code, detail: m.detail}));
   } else if (m.push === 'state') {
     S.host = m.value;
+    if (view() && S.pending) show(...S.pending);
     draw();
   } else if (m.push === 'show') show(m.value.tab, m.value.session);
 });
@@ -132,6 +136,9 @@ function draw() {
 }
 
 function show(tab, target) {
+  // A command can arrive before the first poll, even before the CLI is installed.
+  if (!view()) { S.pending = [tab, target]; return; }
+  S.pending = null;
   $('notice').hidePopover();
   S.tab = ['home', 'add', 'goals', 'settings'].includes(tab) ? tab : 'home';
   if (tab === 'home' && target) { S.open.add(target); S.find = ''; S.only = 'all'; }
@@ -150,7 +157,11 @@ const check = (label, checked, onchange, help, disabled) => h('label.check', nul
 const choose = (value, options, onchange, extra) => h('select', {...extra, value: String(value), onchange: e => onchange(e.target.value)}, Object.entries(options).map(([v, label]) => h('option', {value: v}, label)));
 const dot = tone => h('i.dot.' + tone, {'aria-hidden': 'true'});
 const tag = (label, tone = '') => h('span.tag' + (tone ? '.' + tone : ''), null, label);
-const more = (key, title, body) => h('details.more', {key, open: S.open.has(key), ontoggle: e => { e.target.open ? S.open.add(key) : S.open.delete(key); if (e.target.open) draw(); }}, h('summary', null, title), S.open.has(key) ? body() : null);
+const more = (key, title, body) => h('details.more', {key, open: S.open.has(key), ontoggle: e => {
+  if (!e.target.isConnected || e.target.open === S.open.has(key)) return;
+  e.target.open ? S.open.add(key) : S.open.delete(key);
+  draw();
+}}, h('summary', null, title), S.open.has(key) ? body() : null);
 const toggle = (on, onchange, label, disabled) => h('label.switch', {title: label}, h('input', {type: 'checkbox', role: 'switch', checked: on, disabled, 'aria-label': label, onchange: e => { const want = e.target.checked; e.target.checked = !want; onchange(want); }}), h('i', {'aria-hidden': 'true'}));
 
 const IDLE = {60: '1 分钟', 300: '5 分钟', 600: '10 分钟', 1800: '30 分钟', 3600: '1 小时', 14400: '4 小时'};
@@ -196,7 +207,7 @@ function usageBar() {
   if (!u) return null;
   const now = Date.now() / 1000;
   const rows = Object.entries(u.windows || {}).filter(([k, w]) => !k.startsWith('model:') || w.used >= 50);
-  return h('button.usage', {type: 'button', disabled: S.busy.has('usage'), title: `${u.at ? T.clock(u.at) + ' 读取。' : ''}${u.error ? T.problem(u.error) : ''}点击重新读取，不消耗额度。`, onclick: () => op('usage', 'usage', {}, '额度已更新。')},
+  return h('button.usage', {type: 'button', disabled: S.busy.has('usage'), title: `${u.at ? T.clock(u.at) + ' 读取。' : ''}${u.error ? T.problem(u.error) : ''}点击通过 Claude Code 重新读取额度。`, onclick: () => op('usage', 'usage', {}, '额度已更新。')},
     rows.length ? rows.map(([k, w]) => {
       const past = w.resets_at && w.resets_at < now;
       return h('span', {key: k}, h('span', null, `${T.windowName(k)} ${past ? '已重置' : w.used + '%'}`), h('progress', {max: 100, value: past ? 0 : w.used, class: w.used >= 90 && !past ? 'hot' : ''}), h('small', null, w.resets_at && !past ? T.clock(w.resets_at) + ' 重置' : ''));
@@ -322,6 +333,8 @@ function sessionDetail(x) {
 
 function goalDetail(x, g) {
   const key = x.session + g.id, set = changes => op('g' + key, 'rules', {session: x.session, goal: g.id, changes}, '已保存。'), left = g.deadline - view().now;
+  if (g.review === 'none') return h('div.row', null, h('span', null, g.goal, ' 有效期到 ', T.clock(g.deadline)),
+    g.enabled && btn('延长到 7 天后', () => set({hours: 168}), {kind: 'plain', key: 'g' + key}));
   return more('goal' + key, h('span', null, '目标 · ', g.title || g.id), () => [
     h('p.goaltext', null, g.goal),
     h('ul.criteria', null, Object.entries(g.criteria).map(([k, c]) => h('li', {key: k}, c.description, c.path && h('button.path', {type: 'button', onclick: () => op('o' + k, 'open-file', {root: x.root, file: c.path})}, c.path), ruleText(c) && h('small', null, ruleText(c))))),
@@ -388,13 +401,13 @@ function events(id) {
 
 function openAdd(root) {
   const v = view();
-  S.add ||= {root: '', sessions: null, listed: true, picked: new Set(), fresh: 0, goals: new Set(), skip: new Set(), rules: {...RULES}, options: {...OPTIONS}, monitor: true, code: null, find: ''};
+  S.add ||= {root: '', sessions: null, listed: true, picked: new Set(), fresh: 0, goals: new Set(), skip: new Set(), rules: {...RULES}, options: {...OPTIONS}, monitor: false, code: null, find: ''};
   const known = [...S.host.folders.map(f => f.root), ...(v?.projects || []).map(p => p.root)];
   if (root && !root.includes('|')) pickRoot(root); else if (!S.add.root && known.length) pickRoot(known[0]); else if (S.add.root) pickRoot(S.add.root, true);
 }
 function pickRoot(root, keep) {
   const a = S.add;
-  if (a.root !== root) Object.assign(a, {sessions: null, picked: new Set(), goals: new Set(), skip: new Set(), code: null, fresh: 0});
+  if (a.root !== root) Object.assign(a, {sessions: null, picked: new Set(), goals: new Set(), skip: new Set(), code: null, fresh: 0, hooks: null, monitor: false});
   a.root = root;
   a.hooks = view().projects.find(p => p.root === root)?.hooks || a.hooks;
   loadSessions(keep);
@@ -404,7 +417,7 @@ function pickRoot(root, keep) {
 }
 function loadSessions() {
   const a = S.add, root = a.root;
-  return call('sessions', {root}).then(r => { if (a.root === root) { a.sessions = r.sessions; a.listed = r.listed; draw(); } }, e => say(e.message, true));
+  return call('sessions', {root}).then(r => { if (a.root === root) { a.sessions = r.sessions; a.listed = r.listed; draw(); } }, e => { if (a.root === root) say(e.message, true); });
 }
 
 function add() {
@@ -496,6 +509,7 @@ async function submit(plan) {
     if (failed.length) throw new Error(failed.map(f => `${plan[f.i].t.name}：${f.message}`).join(' '));
     a.goals.clear();
     a.skip.clear();
+    a.monitor = false;
     S.only = 'all';
     S.find = '';
     S.tab = 'home';

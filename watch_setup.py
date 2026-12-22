@@ -8,7 +8,7 @@ from watch_core import EVENTS, QUOTA, Problem, h
 P = pathlib.Path
 TOOL = P(__file__).resolve().with_name("watch.py")
 SETTINGS = ".claude/settings.local.json"
-OURS = re.compile(r"watch\.py['\"]?\s+--home\s.*\bhook\b")
+OURS = re.compile(r"(?<![\w.-])watch\.py['\"]?\s+['\"]?--home['\"]?\s.+?\s['\"]?hook['\"]?(?:\s|$)")
 
 
 # ---------------------------------------------------------------- where hooks live
@@ -80,6 +80,8 @@ def our_hooks(data):
 
 
 def command_home(command):
+    match = re.search(r"'--home'\s+'((?:''|[^'])*)'\s+'hook'", command)
+    if match: return match[1].replace("''", "'")
     with contextlib.suppress(ValueError, IndexError):
         words = shlex.split(command)
         return words[words.index("--home") + 1]
@@ -127,18 +129,26 @@ def hooks_plan(folder, home, remove=False):
     after = json.dumps(new, ensure_ascii=False, indent=indent[1] if indent else 2) + "\n" if new or before is not None else None
     ignored, tracked = git(root, "check-ignore", "-q", SETTINGS), git(root, "ls-files", "--error-unmatch", SETTINGS)
     return {"folder": str(root), "file": str(file), "before": before, "after": after, "changed": new != data, "replaces": sorted(homes),
-            "expect": h((before or "").encode()), "tracked": bool(tracked and tracked.returncode == 0),
+            "expect": h(core.j([str(file), before, after, remove]).encode()), "tracked": bool(tracked and tracked.returncode == 0),
             "exclude": not remove and bool(ignored and ignored.returncode == 1)}
 
 
 def hooks_apply(folder, home, remove=False, expect=None):
-    plan = hooks_plan(folder, home, remove)
     if not remove:
         try: version = run.client_version("claude")
         except Problem: version = ()                 # perhaps only the editor's own copy is installed
         if version and version < run.MIN_CLAUDE: raise Problem("old-claude", "Claude Code 2.1.335 or later is needed")
+    plan = hooks_plan(folder, home, remove)
     if expect is not None and plan["expect"] != expect: raise Problem("settings-changed", "the project settings changed in the meantime; look at them again")
     file, home = P(plan["file"]), P(home).expanduser().resolve()
+    if plan["exclude"] and not plan["tracked"]:
+        where = git(plan["folder"], "rev-parse", "--git-path", "info/exclude")
+        if where and where.returncode == 0:
+            target = P(plan["folder"]) / where.stdout.strip()
+            target.parent.mkdir(exist_ok=True)
+            if target.is_symlink() or target.parent.is_symlink(): raise Problem("settings-link", "exclude file is a link", file=str(target))
+            old = target.read_text(encoding="utf-8") if target.exists() else ""
+            with target.open("a", encoding="utf-8") as f: f.write(("" if not old or old.endswith("\n") else "\n") + "/" + SETTINGS + "\n")
     if plan["changed"]:
         file.parent.mkdir(exist_ok=True)
         if plan["before"] is not None:
@@ -148,13 +158,6 @@ def hooks_apply(folder, home, remove=False, expect=None):
         else: mode = 0o600
         core.atomic(file, plan["after"])
         file.chmod(mode)
-    if plan["exclude"] and not plan["tracked"]:
-        where = git(plan["folder"], "rev-parse", "--git-path", "info/exclude")
-        if where and where.returncode == 0:
-            target = P(plan["folder"]) / where.stdout.strip()
-            target.parent.mkdir(exist_ok=True)
-            old = target.read_text(encoding="utf-8") if target.exists() else ""
-            with target.open("a", encoding="utf-8") as f: f.write(("" if not old or old.endswith("\n") else "\n") + "/" + SETTINGS + "\n")
     return {k: plan[k] for k in ("folder", "file", "changed", "exclude", "tracked")}
 
 

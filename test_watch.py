@@ -97,6 +97,9 @@ class Evidence(Base):
         self.assertEqual(w.parse_markers(f"{one}\nNow I still have to test."), ({}, False))
         self.assertEqual(w.parse_markers("WATCH_COMPLETE {goal: toy}"), ({}, True))
         self.assertEqual(w.parse_markers(""), ({}, False))
+        for bad in (one + "\n" + one, one + "\nWATCH_COMPLETE {}", one.replace('["rows"]', '["rows","rows"]'),
+                    one.replace('["rows"]', '[1]'), 'WATCH_COMPLETE ["goal","checks"]'):
+            self.assertEqual(w.parse_markers(bad), ({}, True))
 
     def test_credentials(self):
         for text in ("sk-ant-" + "a1" * 20, "ghp_" + "a" * 36, "AKIA" + "A" * 16, "-----BEGIN RSA PRIVATE KEY-----"): self.assertTrue(w.CREDENTIAL.search("x " + text))
@@ -118,6 +121,10 @@ class Limits(Base):
         self.assertEqual(value, dt.datetime(2026, 12, 24, 16, tzinfo=dt.timezone.utc).timestamp())
 
     def test_official_messages(self):
+        real = "You've hit your 5-hour limit · resets 12:20am (Asia/Kuala_Lumpur)"
+        at = dt.datetime(2026, 12, 22, 15, 48, tzinfo=dt.timezone.utc).timestamp()
+        self.assertEqual(w.limit_message(real, at)[:2], ("five_hour", at + 32 * 60))
+        self.assertIsNone(w.limit_message(real, at + 40 * 60)[1])   # do not wait a day for a rounded display
         for text, kind in (("You've hit your session limit · resets 3:45pm", "five_hour"), ("You've hit your weekly limit · resets Mon 12:00am", "seven_day"),
                            ("You've hit your Opus limit · resets 3:45pm", "model:opus"), ("You've hit your monthly spend limit · raise it at https://x · your session limit resets 3:45pm", "five_hour"),
                            ("Usage limit reached · limit resets 3:45pm", None)):
@@ -127,8 +134,55 @@ class Limits(Base):
         for text in ("You've hit your monthly spend limit · resets Jan 1", "API Error: Rate limit reached", "Login reached its time limit · Please run /login", None, "The limit is 5"):
             self.assertEqual(w.limit_message(text, self.now), (None, None, None), text)
 
+    def test_dst_and_week_boundary(self):
+        epoch = lambda *a: dt.datetime(*a, tzinfo=dt.timezone.utc).timestamp()
+        self.assertEqual(w.parse_reset("1:30am (America/New_York)", epoch(2026, 11, 1, 5, 45)), epoch(2026, 11, 1, 6, 30))
+        self.assertIsNone(w.parse_reset("2:30am (America/New_York)", epoch(2026, 3, 8, 5)))
+        self.assertEqual(w.parse_reset("Mon 3pm (UTC)", epoch(2026, 12, 28, 16)), epoch(2027, 1, 4, 15))
+
 
 class Completion(Base):
+    def test_question_before_marker_is_not_a_completion(self):
+        self.enroll()
+        for prompt in ("需要你确认后再执行。", "Shall I proceed?", "请让 Codex 接手。"):
+            self.stop(text=prompt + "\n" + w.marker(goal()))
+            self.assertEqual(self.g()["note"]["code"], "decision")
+            self.assertFalse(self.g()["completed"])
+            self.assertIsNone(self.g()["candidate"])
+
+    def test_quota_during_new_work_does_not_inherit_an_old_success(self):
+        self.enroll(mode="managed")
+        self.stop(goal())
+        self.hook("UserPromptSubmit", prompt="one more fix")
+        self.limit()
+        self.hook("SessionEnd")
+        self.stop(goal())   # delayed delivery from an earlier turn cannot clear a quota incident
+        self.assertFalse(self.g()["completed"])
+        self.assertEqual((self.why(), self.why("resume")), ("quota", "grace"))
+        with self.problem("busy"): self.store.retry(A, "toy")
+        self.now = self.d()["incident"]["reset_at"] + w.GRACE
+        self.reading()
+        self.assertEqual(self.why("resume"), "ready")
+
+    def test_evidence_read_finishing_after_new_prompt(self):
+        self.enroll()
+        evaluate = self.store._evaluate
+        def delayed(s, x):
+            result = evaluate(s, x)
+            self.hook("UserPromptSubmit", prompt="please wait")
+            return result
+        self.store._evaluate = delayed
+        self.stop(goal())
+        self.assertEqual((self.d()["phase"], self.g()["candidate"]), ("active", None))
+
+    def test_followup_stop_with_no_prompt_is_still_new_activity(self):
+        self.enroll()
+        self.stop(goal())
+        self.stop(goal(), session_crons=[{}])
+        self.now += 601
+        self.assertEqual(self.why(), "suspended")
+        self.assertFalse(self.g()["completed"])
+
     def test_only_a_validated_final_line_counts(self):
         self.enroll()
         self.stop(text="All done!")
@@ -331,6 +385,99 @@ class Tracking(Base):
 
 
 class Quota(Base):
+    def test_reported_quota_overrides_done_but_needs_two_readings(self):
+        self.enroll(mode="managed")
+        self.stop(text="本次用量已到上限，我先停在这里。\n" + w.marker(goal()))
+        self.hook("SessionEnd")
+        self.assertFalse(self.g()["completed"])
+        self.assertIsNone(self.g()["candidate"])
+        self.assertEqual((self.why(), self.why("resume")), ("quota", "no-reset"))
+        self.reading(five=100)
+        self.assertEqual(self.why("resume"), "grace")
+        self.now += 3600 + w.GRACE
+        self.assertEqual(self.why("resume"), "unconfirmed")
+        self.reading()
+        self.assertEqual(self.why("resume"), "ready")
+
+    def test_no_retroactive_corroboration_of_an_early_checkpoint(self):
+        for s in (A, B):
+            self.enroll(s, mode="managed")
+            self.stop(s=s, text="你的额度已经用完，我停在这里。")
+            self.hook("SessionEnd", s)
+            if s == A: self.reading(five=99)
+        self.now += 901
+        self.reading(week=100)
+        self.now += 86400 + w.GRACE
+        self.reading()
+        for s in (A, B):
+            self.assertEqual(self.why("resume", s=s), "no-reset")
+
+    def test_checkpoint_pending_approval_or_handoff_never_resumes(self):
+        for s, wait in ((A, "请你确认后再继续。"), (B, "请让 Codex 先跑一遍。"), (C, "Shall I push?")):
+            self.enroll(s, mode="managed")
+            self.stop(s=s, text="你的额度已经用完，我到此为止。"+wait)
+            self.hook("SessionEnd", s)
+            with self.problem("busy"): self.store.arm(s, "5h", self.now + 60)
+        self.reading(five=100)
+        self.now += 3600 + w.GRACE
+        self.reading()
+        for s in (A, B, C): self.assertEqual(self.why("resume", s=s), "busy")
+
+    def test_prose_is_not_a_reset_time_or_a_quoted_example(self):
+        self.assertTrue(w.reported_limit("**Stopped at your 5-hour limit** · resets at 00:20"))
+        msg = "本次用量已到上限，我先停在这里。"
+        for text in ("如果" + msg, "> " + msg, "例子：" + msg, "示例：\n" + msg, "“" + msg + "”", "```\n"+msg+"\n```",
+                     "当前用量快到上限，我先停在这里。", "The usage report looks good."):
+            self.assertFalse(w.reported_limit(text), text)
+        self.enroll(mode="managed")
+        self.stop(text="Stopped at your 5-hour limit · resets at 00:20")
+        self.assertIsNone(self.d()["incident"]["reset_at"])
+        self.hook("UserPromptSubmit", prompt="already handled")
+        self.stop(goal())
+        self.assertIsNone(self.d()["incident"])
+        self.assertTrue(self.g()["completed"])
+
+    def test_managed_retry_repeats_goals_if_first_turn_never_reached_model(self):
+        self.closed()
+        self.now = self.d()["incident"]["reset_at"] + w.GRACE
+        self.reading()
+        q, _ = self.store.claim(A, "resume")
+        self.assertEqual(self.store.begin(q), A)
+        self.assertIn(w.marker(goal()), self.hook("SessionStart", source="resume", owner=q.id))
+        self.assertIsNone(self.hook("UserPromptSubmit", prompt="resume", owner=q.id))
+
+    def test_open_session_is_not_closed_on_one_missed_poll(self):
+        self.closed()
+        self.now = self.d()["incident"]["reset_at"] + w.GRACE
+        self.reading()
+        self.store.reap({A: {"status": "idle"}})
+        self.store.reap({})
+        self.assertEqual(self.why("resume", agents={}), "open")
+        self.now += 21
+        self.store.reap({})
+        self.assertEqual(self.why("resume", agents={}), "ready")
+
+    def test_competing_resumes_recheck_shared_limits_before_launch(self):
+        self.closed()
+        self.enroll(B, mode="managed")
+        self.limit(B)
+        self.hook("SessionEnd", B)
+        self.now = self.d()["incident"]["reset_at"] + w.GRACE
+        self.reading()
+        first, second = [self.store.claim(s, "resume")[0] for s in (A, B)]
+        self.assertEqual(self.store.begin(first), A)
+        self.assertIsNone(self.store.begin(second))
+        self.assertFalse(self.d(B)["lease"])
+        self.assertEqual(self.why("resume", s=B), "running")
+
+    def test_never_write_to_a_session_reopened_after_the_claim(self):
+        self.closed(when_open="fork")
+        self.now = self.d()["incident"]["reset_at"] + w.NATIVE_FIRST
+        self.reading()
+        q, _ = self.store.claim(A, "resume", agents={})
+        self.assertIsNone(self.store.begin(q, {A: {"status": "idle"}}))
+        self.assertFalse(self.d()["lease"])
+
     def closed(self, **options):
         self.enroll(mode="managed", **options)
         self.hook("UserPromptSubmit", prompt="go")
@@ -382,13 +529,17 @@ class Quota(Base):
         self.now += w.GRACE
         self.assertEqual(self.why("resume"), "ready")
 
-    def test_unreadable_usage_falls_back_to_the_clock(self):
+    def test_failed_or_partial_readings_never_authorize_launch(self):
         self.closed()
         self.now = self.d()["incident"]["reset_at"] + w.GRACE
         for _ in range(3):
             self.assertEqual(self.why("resume"), "unconfirmed")
             self.store.usage_failed("client-timeout")
-        self.assertEqual(self.why("resume"), "ready")
+        self.assertEqual(self.why("resume"), "unconfirmed")
+        self.store.usage_reading({"seven_day": {"used": 70, "resets_at": self.now + 86400}})
+        self.assertEqual(self.why("resume"), "unconfirmed")
+        self.store.usage_reading({"five_hour": {"used": 100, "resets_at": None}})
+        self.assertEqual(self.why("resume"), "unconfirmed")
         self.reading()
         self.store.usage_failed("usage-model-call")
         self.assertEqual(self.why("resume"), "ready")
@@ -557,7 +708,7 @@ class WrapUp(Base):
 class Runs(Base):
     def ready(self, s=A, **options):
         self.enroll(s, mode="managed", **options)
-        self.limit(s)
+        self.limit(s, "You've hit your 5-hour limit · resets " + dt.datetime.fromtimestamp(self.now + 3600).strftime("%H:%M"))
         self.hook("SessionEnd", s, reason="other")
         self.now = self.d(s)["incident"]["reset_at"] + w.GRACE
         self.reading()
@@ -779,12 +930,50 @@ class Reviews(Base):
         self.store.put("codex_cooldown", {"until": self.now + 60})
         self.assertEqual(self.why(goal="c"), "cooldown")
 
-    def test_later_state_change_does_not_touch_a_frozen_review(self):
+    def test_review_of_previous_turn_does_not_close_the_new_turn(self):
         self.finished()
         q = self.claim()
         self.hook("UserPromptSubmit", prompt="one more thing")
         self.store.finish(q, "reviewed", {}, "complete")
-        self.assertIsNotNone(self.g()["finished"])
+        self.assertIsNone(self.g()["finished"])
+        self.assertEqual(self.why(), "suspended")
+        self.assertEqual(self.store.history(A)[-1]["detail"]["status"], "hold")
+
+    def test_file_changed_during_review(self):
+        self.finished()
+        q = self.claim()
+        (self.root / "proof.txt").write_text("rows=1\nnew change\n")
+        self.assertEqual(self.store.finish(q, "reviewed", {}, "complete"), "hold")
+        self.assertIsNone(self.g()["finished"])
+        self.assertEqual(self.why(), "suspended")
+
+    def test_pausing_rechecking_limits_and_reaping_a_reservation(self):
+        self.finished()
+        q, _ = self.store.claim(A, "review", "toy")
+        self.store.pause_all()
+        self.assertIsNone(self.store.begin(q))
+        self.assertEqual(self.store.claim(A, "review", "toy", automatic=True)[1]["code"], "disabled")
+        self.store.monitor(A, "toy", True)
+        q, _ = self.store.claim(A, "review", "toy")
+        self.store.limits(review_per_day=0)
+        self.assertIsNone(self.store.begin(q))
+        self.store.limits(review_per_day=1)
+        q, _ = self.store.claim(A, "review", "toy")
+        with self.store.tx() as c: c.execute("update actions set body=json_set(body,'$.pid',0)")
+        self.now += 61
+        self.store.reap({})
+        self.assertEqual(self.why(), "ready")
+        self.assertIsNone(self.store.begin(q))
+
+    def test_review_parallel_limit_after_two_claims(self):
+        self.store.limits(review_parallel=1)
+        self.enroll(goals=[goal(), goal("two")])
+        self.stop(goal(), goal("two"))
+        self.now += 601
+        first, second = [self.store.claim(A, "review", name)[0] for name in ("toy", "two")]
+        self.assertEqual(self.store.begin(first), A)
+        self.assertIsNone(self.store.begin(second))
+        self.assertEqual(self.why(goal="two"), "running")
 
 
 class Storage(Base):
@@ -794,6 +983,7 @@ class Storage(Base):
              create table picks (code text, sid text, cwd text, ts real, primary key(code,sid,cwd));"""
 
     def test_upgrade_from_04(self):
+        from concurrent.futures import ThreadPoolExecutor
         home = self.tmp / "old"
         home.mkdir()
         body = dict(root=str(self.root), goal=goal() | {"review_files": []}, mode="managed", review="cli", idle=60, deadline=T0 + 9999, claude_model="haiku", pending_result=False,
@@ -810,9 +1000,9 @@ class Storage(Base):
         def opened():
             ready.wait()
             w.Store(home, lambda: self.now)
-        threads = [threading.Thread(target=opened) for _ in range(4)]
-        for t in threads: t.start()
-        for t in threads: t.join()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            workers = [pool.submit(opened) for _ in range(4)]
+            for worker in workers: worker.result()
         st = w.Store(home, lambda: self.now)
         d = st.get(A)[1]
         g = d["goals"]["toy"]
@@ -820,10 +1010,10 @@ class Storage(Base):
         self.assertEqual((g["completed"], g["require_close"], g["reviewed"]["status"], g["candidate"]["response"], g["monitor"]), (True, True, "reviewed", "ok", False))
         self.assertTrue((home / "watch.db.v0.bak").exists())
         self.assertEqual(st.review_gate(d, g, A, T0 + 100)["code"], "same")
-        with sqlite3.connect(home / "watch.db.v0.bak") as old: self.assertIn("completed_once", old.execute("select body from sessions").fetchone()[0])
+        with contextlib.closing(sqlite3.connect(home / "watch.db.v0.bak")) as old: self.assertIn("completed_once", old.execute("select body from sessions").fetchone()[0])
 
     def test_newer_state_is_refused(self):
-        with sqlite3.connect(self.store.db) as c: c.execute("pragma user_version=99")
+        with contextlib.closing(sqlite3.connect(self.store.db)) as c: c.execute("pragma user_version=99")
         with self.problem("newer-state"): w.Store(self.store.home)
 
     def test_private_files(self):

@@ -19,6 +19,8 @@ MODES = ("observe", "managed")
 WHEN_OPEN = ("notify", "fork")
 PERMISSIONS = ("readonly", "edit", "project")
 REVIEWS = ("cli", "gui", "gui-queue", "dot")
+LIMIT_GOAL = {"id": "limits", "title": "仅监控额度", "goal": "只跟踪会话的额度中断与恢复，不要求完成行，不送审。",
+              "criteria": {"resume": {"description": "仅在确认本会话因额度停止后处理"}}}
 LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z")
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@\[\]-]{0,127}\Z")
 MARK = "WATCH_COMPLETE"
@@ -97,7 +99,16 @@ def atomic(path, text):
 def alive(pid):
     """False only when the process is certainly gone."""
     if not isinstance(pid, int) or pid <= 0: return False
-    if os.name == "nt": return True      # signal 0 is CTRL_C there, not a probe
+    if os.name == "nt":
+        # Never send signal 0 on Windows. A process handle is signalled after exit.
+        import ctypes
+        from ctypes import wintypes
+        api = ctypes.WinDLL("kernel32", use_last_error=True)
+        api.OpenProcess.restype = wintypes.HANDLE
+        handle = api.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle: return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER: nonexistent PID
+        try: return api.WaitForSingleObject(wintypes.HANDLE(handle), 0) != 0
+        finally: api.CloseHandle(wintypes.HANDLE(handle))
     try: os.kill(pid, 0)
     except ProcessLookupError: return False
     except OSError: return True
@@ -269,15 +280,17 @@ def parse_markers(text):
         if not line.startswith(MARK): break
         try:
             m = json.loads(line[len(MARK):].lstrip(" :"))
-            if set(m) != {"goal", "checks"} or not isinstance(m["checks"], list): raise ValueError
-            found.setdefault(m["goal"], m["checks"])
+            if (not isinstance(m, dict) or set(m) != {"goal", "checks"} or not isinstance(m["goal"], str)
+                    or not isinstance(m["checks"], list) or not all(isinstance(i, str) for i in m["checks"])
+                    or len(set(m["checks"])) != len(m["checks"]) or m["goal"] in found): raise ValueError
+            found[m["goal"]] = m["checks"]
         except (ValueError, TypeError): broken = True
-    return found, broken
+    return ({} if broken else found), broken
 
 
 def instructions(d, t):
     """Context for Claude, phrased as facts: the hooks guide warns that commands read like prompt injection."""
-    goals = active_goals(d, t)
+    goals = {k: g for k, g in active_goals(d, t).items() if g["review"] != "none"}
     if not goals:
         if d.get("child"):
             return (f"The user's local tracker ({NAME}) continued this session's tracked goals in a copy of this conversation "
@@ -326,9 +339,14 @@ def parse_reset(text, now):
         hour = int(m["h"]) % 12 + (12 if m["ap"].lower() == "p" else 0)
     elif m["h24"]: hour = int(m["h24"])
     local = dt.datetime.fromtimestamp(now, zone)
-    def at(day, year=None):
+    def at(day):
         naive = dt.datetime.combine(day, dt.time(hour, minute))
-        return (naive.replace(tzinfo=zone) if zone else naive).timestamp()
+        # The clock repeats an hour in autumn. Choose the next actual occurrence;
+        # reject wall times skipped in spring instead of silently adding an hour.
+        times = sorted({naive.replace(tzinfo=zone, fold=fold).timestamp() for fold in (0, 1)})
+        valid = [ts for ts in times if dt.datetime.fromtimestamp(ts, zone).replace(tzinfo=None) == naive]
+        if not valid: raise ValueError("nonexistent local time")
+        return next((ts for ts in valid if ts >= now - 60), valid[-1])
     try:
         if m["mon"]:
             month, day = MONTHS.index(m["mon"].lower()) + 1, int(m["day"])
@@ -341,7 +359,7 @@ def parse_reset(text, now):
         else:
             value = at(local.date())
             if value < now - 60: value = at(local.date() + dt.timedelta(1))
-    except ValueError: return None
+    except (ValueError, OverflowError, OSError): return None
     return value if now - 3600 <= value <= now + 9 * 86400 else None
 
 
@@ -353,7 +371,46 @@ def limit_message(text, now):
     if word in ("spend", "budget", "time"): return None, None, None
     kind = {"session": "five_hour", "5-hour": "five_hour", "hour": "five_hour", "weekly": "seven_day", "week": "seven_day",
             "opus": "model:opus", "sonnet": "model:sonnet", "haiku": "model:haiku", "fable": "model:fable"}.get(word)
-    return kind, parse_reset(m[2], now), " ".join(m[0].split())[:120]
+    reset = parse_reset(m[2], now)
+    if kind == "five_hour" and reset and reset > now + 6 * 3600: reset = None
+    return kind, reset, " ".join(m[0].split())[:120]
+
+
+# A first-person checkpoint is weaker evidence than StopFailure. Never take a
+# time or permission to spend quota from prose, including quoted examples.
+LIMIT_REPORT = re.compile(
+    r"^(?:(?:本次|当前|你的|您的|本周|这次|这轮|5\s*小时|五小时)(?:的)?)?(?:用量|额度|配额)"
+    r"(?:已经|已)?(?:达?到(?:了)?上限|(?:用完|用尽|耗尽)(?:了)?|触及上限)[，,。.!！\s·]*"
+    r"(?:我(?:就|先|只能|暂时)?(?:停在这里|停到这里|到此为止|暂停|停下)|先停在这里)(?=$|[，,。.!！\s*_])"
+    r"|^Stopped at your (?:5-hour|weekly) limit\b", re.I)
+DECISION = re.compile(r"等(?:待)?你.{0,12}(?:确认|决定|批准)|请(?:你)?确认|需要你(?:决定|确认|批准)|等你回复|"
+                      r"(?:交给|请让|移交给?)\s*Codex|(?:handed off to|handoff to) Codex|"
+                      r"waiting for (?:your |user )?(?:input|approval|confirmation)|need your (?:approval|decision)|[?？]\s*$", re.I)
+
+
+def reported_limit(text):
+    if not isinstance(text, str): return False
+    fence, example = False, False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith(("```", "~~~")):
+            fence = not fence
+        elif line and not fence:
+            if not example and LIMIT_REPORT.match(line.strip("*_ ")): return True
+            example = bool(re.search(r"(?:示例|例如|举例|引文|引用|如下|example|quote)[：:]\s*$", line, re.I))
+    return False
+
+
+def needs_decision(text):
+    # A final question can precede one or more otherwise valid completion lines.
+    lines, length = [], 0
+    for line in reversed(text.splitlines()):
+        line = line.strip().strip("`*_> ")
+        if not line or line.startswith(MARK): continue
+        lines.append(line[-600:])
+        length += len(line)
+        if length >= 600: break
+    return bool(DECISION.search("\n".join(reversed(lines))[-600:]))
 
 
 # ---------------------------------------------------------------- state
@@ -361,6 +418,7 @@ def limit_message(text, now):
 Claim = namedtuple("Claim", "id session goal action how version bucket context")
 
 GATES = {
+    "tracking": "tracking usage stops only, no review",
     "ready": "ready", "untracked": "session is not enrolled", "disabled": "disabled", "clock": "clock moved backward",
     "deadline": "deadline reached", "conflict": "another client used this session during a managed run; no action",
     "external": "external jobs unknown", "jobs": "external jobs still running",
@@ -389,9 +447,17 @@ def active_goals(d, t=None):
     return {k: g for k, g in d["goals"].items() if g["enabled"] and not g["finished"] and (t is None or t < g["deadline"])}
 
 
+def suspend(g):
+    """Keep the evidence for confirmation, but don't let an old turn prevent a new one from resuming."""
+    if g["finished"]: return
+    if g["candidate"]: g["candidate"]["suspended"] = True
+    g.update(completed=False, allow_flagged=False)
+
+
 def new_goal(spec, t, review="cli", idle=600, hours=168, require_close=False, gui_thread=None, file=None,
              judge=False, monitor=False, allow_background=False):
-    if review not in REVIEWS: raise Problem("bad-rule", "unknown review method", field="review")
+    if review not in REVIEWS and not (review == "none" and spec["id"] == LIMIT_GOAL["id"]):
+        raise Problem("bad-rule", "unknown review method", field="review")
     if type(idle) is not int or not 60 <= idle <= 86400: raise Problem("bad-rule", "quiet period must be 60 to 86400 seconds", field="idle")
     if not isinstance(hours, (int, float)) or not 1 <= hours <= MAX_HOURS: raise Problem("bad-rule", "deadline must be 1 to 336 hours", field="hours")
     if review == "gui-queue":
@@ -462,18 +528,34 @@ class Store:
             found = c.execute("pragma user_version").fetchone()[0]
             if found == SCHEMA: return
             if found > SCHEMA: raise Problem("newer-state", "this state directory was written by a newer version")
-            c.execute("pragma journal_mode=wal")
+            # Switching to WAL can return SQLITE_BUSY immediately, bypassing
+            # the connection timeout when two windows open an old DB at once.
+            deadline = time.monotonic() + self.timeout
+            while True:
+                try:
+                    c.execute("pragma journal_mode=wal").fetchone()
+                    break
+                except sqlite3.OperationalError as ex:
+                    if "locked" not in str(ex) or time.monotonic() >= deadline: raise
+                    time.sleep(.025)
+            c.execute("begin immediate")
+            found = c.execute("pragma user_version").fetchone()[0]
+            if found == SCHEMA: return
+            if found > SCHEMA: raise Problem("newer-state", "this state directory was written by a newer version")
             if c.execute("select 1 from sqlite_master where name='sessions'").fetchone():
                 backup = self.home / f"watch.db.v{found}.bak"
                 if not backup.exists():
-                    os.close(os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-                    copy = sqlite3.connect(backup)
-                    try: c.backup(copy)
-                    finally: copy.close()
-            c.execute("begin immediate")
-            if c.execute("pragma user_version").fetchone()[0] != SCHEMA:
-                self._create(c)
-                c.execute(f"pragma user_version={SCHEMA}")
+                    # Keep the write reservation while a separate reader copies
+                    # the old schema. Publish only a complete backup.
+                    tmp = backup.with_name(backup.name + "." + new_id())
+                    os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+                    try:
+                        with contextlib.closing(self._connect()) as reader, contextlib.closing(sqlite3.connect(tmp)) as copy:
+                            reader.backup(copy)
+                        os.replace(tmp, backup)
+                    finally: tmp.unlink(missing_ok=True)
+            self._create(c)
+            c.execute(f"pragma user_version={SCHEMA}")
             c.execute("commit")
         finally:
             if c.in_transaction: c.rollback()
@@ -597,7 +679,7 @@ class Store:
             c.execute("delete from projects where root=?", (str(root),))
         return {"root": str(root)}
 
-    def enroll(self, s, root, goals, rules=None, options=None, active=False):
+    def enroll(self, s, root, goals, rules=None, options=None, active=False, *, existing=None):
         """Track `goals` (specs) for a session; adding to a session that is already tracked keeps its state.
         `active`: the session is working right now, so its goals are announced next to the next tool result."""
         s, root = sid(s), P(root).expanduser().resolve()
@@ -609,6 +691,7 @@ class Store:
         with self.tx() as c:
             v, d = self._get(c, s)
             fresh = d is None
+            if existing is not None and not fresh: raise Problem("goal-exists", "session is already tracked", goal="limits")
             if fresh: v, d = 0, new_session(root, t)
             elif d["root"] != str(root): raise Problem("other-project", "session is already tracked in another project folder", root=d["root"])
             for n, spec in enumerate(specs):
@@ -623,6 +706,17 @@ class Store:
             seen = c.execute("select * from seen where sid=?", (s,)).fetchone()
             if fresh and seen:
                 d.update(title=d["title"] or seen["title"], client=seen["client"], heard=seen["last"], host="ended" if seen["event"] == "SessionEnd" else "open")
+            if existing is not None:
+                last = existing["at"]
+                if not 0 < last <= t or (seen and seen["last"] > last):
+                    raise Problem("changed", "session activity changed; check its latest status")
+                d.update(last=last, phase="active" if active else "idle", host="open" if existing["open"] else d["host"])
+                if existing["notice"]:
+                    kind, reset, text = limit_message(existing["notice"], last)
+                    if kind not in WINDOWS or not reset or reset <= t or active:
+                        raise Problem("bad-time", "need an idle session and its current official plan limit notice")
+                    d.update(phase="quota", incident=new_incident(last, kind=kind, reset_at=reset, source="user", text=text))
+                    self._stretch(d, t)
             if fresh: c.execute("insert into sessions values(?,?,?)", (s, 0, j(d)))
             else: self._save(c, s, v, d)
             c.execute("insert or ignore into projects values(?,?,?)", (str(root), root.name, t))
@@ -639,9 +733,13 @@ class Store:
         return self.update(s, "options", change)
 
     def rules(self, s, goal=None, **changes):
+        if changes.keys() - {"review", "gui_thread", "idle", "hours", "require_close", "allow_background", "judge"}:
+            raise Problem("bad-rule", "only review settings can be changed here")
         """Schedule and review method may change later. Goal text and criteria stay frozen."""
         def change(d, t):
             label, g = self.pick_goal(d, goal)
+            if "review" in changes and (changes["review"] == "none" or g["review"] == "none"):
+                raise Problem("bad-rule", "add a separate goal for review")
             fresh = new_goal(g["spec"], t, **{k: g[k] for k in ("review", "gui_thread", "idle", "require_close", "allow_background", "judge")}
                              | {"hours": 1} | changes)
             for key in changes: g["deadline" if key == "hours" else key] = fresh["deadline" if key == "hours" else key]
@@ -655,7 +753,8 @@ class Store:
                 if not d["enabled"] or not g["enabled"]: raise Problem("disabled", "tracking of this goal is off")
                 if g["finished"]: raise Problem("finished", "goal already passed review")
                 if t >= g["deadline"]: raise Problem("deadline", "deadline reached; extend it first")
-                if not d["external"]: raise Problem("external", "confirm first that external jobs are absent or all registered")
+                if not d["external"] and not (d["mode"] == "observe" and g["review"] == "none"):
+                    raise Problem("external", "confirm first that external jobs are absent or all registered")
             g["monitor"] = bool(on)
             return {"goal": label, "on": bool(on)}
         return self.update(s, "monitor", change)
@@ -690,6 +789,8 @@ class Store:
             _, d = self._get(c, s)
             if d is None: raise Problem("untracked", "session is not enrolled")
             if d["lease"]: raise Problem("owner", "a run of this tool still owns the session")
+            if c.execute("select 1 from actions where sid=? and status in ('claimed','dispatching')", (s,)).fetchone():
+                raise Problem("owner", "a step is still in progress")
             ids = [r["id"] for r in c.execute("select id from actions where sid=?", (s,))]
             for table in ("sessions", "actions", "events"): c.execute(f"delete from {table} where sid=?", (s,))
         return ids
@@ -723,13 +824,17 @@ class Store:
         try: s = sid(x.get("session_id"))
         except Problem: return None
         e = x["hook_event_name"]
-        stops = self._evaluate(s, x) if e == "Stop" else {}
+        turn, stops = self._evaluate(s, x) if e == "Stop" else (None, {})
         with self.tx() as c:
             t = self.clock()
             if e != "PostToolBatch": self._heard(c, s, x, t, client)
             v, d = self._get(c, s)
             if d is None or not d["enabled"]: return None
+            # Evidence reads run outside the write lock. A later prompt, failure or stop wins.
+            if e == "Stop" and turn != d.get("turn", 0): return None
             before = j(d)
+            if e in ("UserPromptSubmit", "Stop", "StopFailure", "Interrupt", *TOOL_EVENTS):
+                d["turn"] = d.get("turn", 0) + 1
             detail, say = self._apply(c, s, d, x, e, t, owner, stops)
             title = x.get("session_title")
             if isinstance(title, str) and title and not d["named"]: d["title"] = title[:200]
@@ -756,11 +861,12 @@ class Store:
     def _evaluate(self, s, x):
         """Read evidence before taking the write lock: large files must not hold up other sessions' hooks."""
         with self.tx(False) as c: _, d = self._get(c, s)
-        if d is None or not d["enabled"]: return {}
+        if d is None or not d["enabled"]: return None, {}
         text = x.get("last_assistant_message")
         text = text if isinstance(text, str) else ""
         found, broken = parse_markers(text)
-        return {label: self._evaluate_goal(label, g, d["root"], x, text, found, broken) for label, g in active_goals(d, self.clock()).items()}
+        return d.get("turn", 0), {label: self._evaluate_goal(label, g, d["root"], x, text, found, broken)
+                                   for label, g in active_goals(d, self.clock()).items() if g["review"] != "none"}
 
     @staticmethod
     def _evaluate_goal(label, g, root, x, text, found, broken):
@@ -773,7 +879,7 @@ class Store:
         if label not in found:
             out["note"] = {"code": "marker-other" if found else "marker-broken" if broken else "marker-none"} if text.strip() else {"code": "no-reply"}
             return out
-        want, got = set(spec["criteria"]), {str(i)[:64] for i in found[label]}
+        want, got = set(spec["criteria"]), set(found[label])
         if want != got: out["note"] = {"code": "marker-checks", "missing": sorted(want - got), "extra": sorted(got - want)}
         elif len(text.encode("utf-8")) > MAX_FINAL: out["note"] = {"code": "reply-large"}
         elif not isinstance(x.get("background_tasks"), list) or not isinstance(x.get("session_crons"), list): out["note"] = {"code": "background-unknown"}
@@ -815,22 +921,24 @@ class Store:
 
         if e == "SessionStart":
             d["host"] = "open"
+            if d["agent"]: d["agent"]["missing"] = None
             if d["phase"] in ("enrolled", "closed"): d["phase"] = "idle"
             detail["source"] = str(x.get("source"))[:20]
         elif e in ("UserPromptSubmit", *TOOL_EVENTS):
             d.update(host="open", phase="active")
-            for g in d["goals"].values():
-                if g["candidate"]: g["candidate"]["suspended"] = True
+            if d["agent"]: d["agent"]["missing"] = None
+            for g in d["goals"].values(): suspend(g)
             if e == "UserPromptSubmit" and not owned: d["resumes"] = 0
             if inc and e == "PostToolUse":
                 inc["progress"] = True
                 if inc["native_seen"]: d["recovery"] = {"status": "native-progress", "at": t}
             elif inc and not inc["native_seen"]: inc["manual_attempt"] = True
         elif e == "Interrupt":
+            for g in d["goals"].values(): suspend(g)
             d["phase"] = "interrupted"
             if inc: inc["manual_attempt"] = True
         elif e == "StopFailure": detail |= self._stop_failure(c, d, x, t)
-        elif e == "Stop": detail |= self._stop(c, d, stops, t)
+        elif e == "Stop": detail |= self._stop(c, d, stops, t, x)
         elif e == "SessionEnd":
             # /clear, /resume and closing the panel all end the session; a validated completion stays valid.
             d["host"] = "ended"
@@ -839,7 +947,9 @@ class Store:
 
         if e != "SessionEnd": d["last"] = t
         if e == "UserPromptSubmit": say = self._say(c, s, d, t)
-        elif e == "SessionStart": say = self._say(c, s, d, t, again=x.get("source") != "resume", wrap=False)
+        elif e == "SessionStart":
+            # The first turn may have hit quota before its context reached the model.
+            say = self._say(c, s, d, t, again=x.get("source") != "resume" or (owned and d["pending_result"]), wrap=False)
         return detail, say
 
     def _say(self, c, s, d, t, again=False, wrap=True):
@@ -862,7 +972,7 @@ class Store:
             d.update(phase="error", incident=None)
             return {"error": error[:40]}
         d["phase"] = "quota"
-        if inc is None or inc["cause"] == "wrapup" or inc["native_seen"] or inc["manual_attempt"] or inc["progress"]:
+        if inc is None or inc["cause"] != "limit" or inc["native_seen"] or inc["manual_attempt"] or inc["progress"]:
             inc = d["incident"] = new_incident(t)       # the last thing known is a stop, whoever restarted it before
         kind, at, text = limit_message(x.get("last_assistant_message"), t)
         if text: inc["text"] = text
@@ -873,10 +983,23 @@ class Store:
         self._stretch(d, t)
         return {"error": error, "kind": inc["kind"], "reset": inc["reset_at"]}
 
-    def _stop(self, c, d, stops, t):
+    def _stop(self, c, d, stops, t, x):
         inc = d["incident"]
+        if inc and not (inc["native_seen"] or inc["manual_attempt"] or inc["progress"]):
+            return {"ignored": "stopped-at-limit"}
         if inc and inc["native_seen"]: d["recovery"] = {"status": "native-progress", "at": t}
         d.update(incident=None, signals={}, phase="idle", waiting=None)
+        text = x.get("last_assistant_message")
+        text = text if isinstance(text, str) else ""
+        decision = needs_decision(text)
+        blocked = bool(decision or x.get("background_tasks") or x.get("session_crons"))
+        if reported_limit(text):
+            for g in active_goals(d, t).values(): suspend(g)
+            d.update(phase="quota", incident=new_incident(t, "reported", source="reply", needs_input=blocked))
+            return {"reported_limit": True, "needs_input": blocked}
+        if decision:
+            for r in stops.values():
+                if r["candidate"]: r.update(candidate=None, note={"code": "decision"})
         accepted = [k for k, r in stops.items() if r["candidate"]]
         notes = {}
         for label, r in stops.items():
@@ -885,15 +1008,18 @@ class Store:
             kept = g["candidate"]
             if r["candidate"]:
                 g["candidate"] = r["candidate"] | {"id": new_id(), "since": t, "suspended": False}
-                if not d["pending_result"]: g["completed"] = True
-            elif kept and kept["suspended"] and accepted and r["same"]:
+                g.update(completed=not d["pending_result"], allow_flagged=False)
+            elif kept and accepted and r["same"] and r["note"]["code"] == "marker-other":
                 kept.update(id=new_id(), since=t, suspended=False)      # this turn finished another tracked goal
+                g["completed"] = not d["pending_result"]
                 r["note"] = None
+            elif kept:
+                suspend(g)
             g["note"] = r["note"] and r["note"] | {"at": t}
             notes[label] = r["note"]["code"] if r["note"] else "accepted"
         wrap = self._meta(c, "wrap")
         pending = [g for g in active_goals(d, t).values() if not g["completed"]]
-        if wrap and d["wrap_notice"] == wrap["id"] and wrap["resets_at"] > t and pending and not accepted:
+        if wrap and not blocked and d["wrap_notice"] == wrap["id"] and wrap["resets_at"] > t and pending and not accepted:
             d.update(phase="quota", incident=new_incident(t, "wrapup", kind=wrap["window"], reset_at=wrap["resets_at"], source="usage"))
             self._stretch(d, t)
         return {"goals": notes}
@@ -962,7 +1088,7 @@ class Store:
         limits, wrap = self._limits(c), None
         for name in WINDOWS:
             w = merged.get(name)
-            if w and w["used"] >= limits["wrap_" + name] and (w["resets_at"] or 0) > t:
+            if w and 100 > w["used"] >= limits["wrap_" + name] and (w["resets_at"] or 0) > t:
                 wrap = {"id": f"{name}:{int(w['resets_at']) // 600}", "window": name, "used": w["used"], "resets_at": w["resets_at"]}
         self._put(c, "wrap", wrap)
         self._flag(c)
@@ -994,15 +1120,26 @@ class Store:
     def _confirm(self, d, windows, t):
         """Let a fresh reading settle an open limit: a later reset time, or the go-ahead."""
         inc = d["incident"]
-        if not inc or inc["native_seen"] or inc["manual_attempt"] or inc["auto_blocked"]: return False
+        if not inc or inc["native_seen"] or inc["manual_attempt"] or inc["progress"] or inc["auto_blocked"]: return False
+        if inc["cause"] == "reported" and not inc["reset_at"]:
+            if inc.get("checked"): return False
+            if t - inc["seen"] > 900:
+                inc["checked"] = t  # a later limit in another session cannot explain this stop
+                return True
         full = self._full(windows, t, inc["kind"])
         if full:
             kind = max(full, key=lambda k: full[k]["resets_at"])
+            if full[kind]["resets_at"] < (inc["reset_at"] or 0): return False
             inc.update(kind=kind, reset_at=full[kind]["resets_at"], source="usage", confirmed=None)
             self._stretch(d, t)
+        elif inc["cause"] == "reported" and inc["reset_at"] is None:
+            inc["checked"] = t  # no corroborating plan limit; never turn this into a transient 429
+        elif (inc["kind"] in WINDOWS and inc["kind"] not in windows) or any(w["used"] >= 100 for k, w in windows.items() if k in WINDOWS or k == inc["kind"]):
+            # A full window with a missing or stale reset is not evidence of recovery.
+            inc["confirmed"] = None
         elif inc["reset_at"] is None and not inc["reset_observed"]:
             inc.update(kind=inc["kind"] or "transient", reset_at=t, source="usage", confirmed=t)    # no plan window is used up
-        elif t >= (inc["reset_at"] or inc["reset_observed"]): inc["confirmed"] = t
+        elif t >= (inc["reset_at"] or inc["reset_observed"]) + GRACE: inc["confirmed"] = t
         else: return False      # an early reading may be cached, so it never shortens a known wait
         return True
 
@@ -1013,7 +1150,7 @@ class Store:
 
     @staticmethod
     def readable(usage):
-        """Whether waiting for a usage reading still makes sense; otherwise times and grace periods have to do."""
+        """Whether a failed usage query needs attention. Failures never authorize a launch."""
         return usage.get("error") not in ("usage-model-call", "usage-format") and usage.get("failures", 0) < 3
 
     # ------------------------------------------------------------ manual steps
@@ -1022,6 +1159,7 @@ class Store:
         def change(d, t):
             inc = d["incident"]
             if not inc or inc["progress"] or inc["manual_attempt"] or inc["native_seen"]: raise Problem("no-incident", "no unresolved quota incident to arm")
+            if inc.get("needs_input"): raise Problem("busy", "this checkpoint is waiting for the user or background work")
             if not t <= reset <= t + 9 * 86400 or reset < inc["seen"]: raise Problem("bad-time", "reset time must be future and after incident")
             self._set_reset(inc, {"5h": "five_hour", "weekly": "seven_day"}.get(kind, kind), reset, "user")
             inc["auto_blocked"] = False
@@ -1035,8 +1173,8 @@ class Store:
             if start == (name in d["jobs"]): raise Problem("bad-job", "job already present" if start else "job was not started")
             if start: d["jobs"][name] = t
             else: d["jobs"].pop(name)
-            for g in d["goals"].values():
-                if g["candidate"]: g["candidate"]["suspended"] = True     # results of the job may change the conclusion
+            d["turn"] = d.get("turn", 0) + 1
+            for g in d["goals"].values(): suspend(g)
             d["last"] = t
             return {"job": name, "start": start}
         return self.update(s, "job", change)
@@ -1050,7 +1188,7 @@ class Store:
             if d["phase"] == "active" or d["incident"]: raise Problem("busy", "wait until the session is idle")
             if fingerprint(collect(d["root"], g["spec"])) != k["hashes"]: raise Problem("changed", "evidence changed since that completion; ask Claude for a new finished line")
             k.update(id=new_id(), since=t, suspended=False)
-            g["note"] = None
+            g.update(note=None, completed=True)
             return {"goal": label}
         return self.update(s, "confirmed", change)
 
@@ -1069,6 +1207,7 @@ class Store:
             label, g = self.pick_goal(d, goal)
             k = g["candidate"]
             if not g["enabled"] or not k: raise Problem("marker", "there is no completion to review")
+            if k["suspended"] or d["incident"] or d["phase"] == "active": raise Problem("busy", "confirm the completion before retrying")
             if fingerprint(collect(d["root"], g["spec"])) != k["hashes"]: raise Problem("changed", "evidence changed since that completion; ask Claude for a new finished line")
             k.update(id=new_id(), suspended=False, tries=0, retry_at=0)
             g.update(granted=g["granted"] + 1, finished=None, reviewed=None, monitor=True, allow_flagged=bool(allow_flagged))
@@ -1111,8 +1250,8 @@ class Store:
     def presence(d, s, agents):
         """'busy', 'idle', 'closed' or 'unknown'. The official session list outranks our last hook event."""
         live = agents.get(s) if agents is not None else None
-        if live: return "busy" if live.get("status") in ("busy", "waiting") else "idle"
-        if d["host"] in ("closed", "ended") or (agents is not None and d["agent"]): return "closed"
+        if live: return "idle" if live.get("status") == "idle" and not live.get("waitingFor") else "busy"
+        if d["host"] in ("closed", "ended"): return "closed"
         return "unknown"
 
     def review_gate(self, d, g, s, t, agents=None):
@@ -1121,6 +1260,7 @@ class Store:
         if t < d["last"] - CLOCK_SLACK: return gate("clock")
         if t >= g["deadline"]: return gate("deadline")
         if d["conflict"]: return gate("conflict")
+        if g["review"] == "none": return gate("quota") if d["incident"] else gate("tracking")
         if d["jobs"]: return gate("jobs")
         if not d["external"]: return gate("external")
         if d["pending_result"]: return gate("result")
@@ -1146,7 +1286,7 @@ class Store:
         if t < d["last"] - CLOCK_SLACK: return gate("clock")
         if not active_goals(d, t): return gate("deadline")
         if d["mode"] != "managed": return gate("observe")
-        if all(g["completed"] for g in goals.values()): return gate("goals-done")
+        if all(g["completed"] for g in active_goals(d, t).values()): return gate("goals-done")
         if d["conflict"]: return gate("conflict")
         if d["jobs"]: return gate("jobs")
         if not d["external"]: return gate("external")
@@ -1154,6 +1294,7 @@ class Store:
         i = d["incident"]
         if not i: return gate("no-incident")
         if i["native_seen"] or i["manual_attempt"] or i["progress"]: return gate("native")
+        if i.get("needs_input"): return gate("busy")
         if i["auto_blocked"]: return gate("native-off")
         reset = i["reset_at"] or i["reset_observed"]
         if not reset: return gate("no-reset")
@@ -1165,12 +1306,14 @@ class Store:
             if t < reset + NATIVE_FIRST: return gate("native-first", reset + NATIVE_FIRST)
         return None
 
-    def _budget(self, c, d, g, s, action, t):
-        """Shared, account-wide brakes. Counted in the same transaction as the claim, so two windows cannot overspend."""
+    def _budget(self, c, d, g, s, action, t, own=None):
+        """Check cross-window limits both at reservation and in the transaction that starts the step."""
         limits, day = self._limits(c), t - 86400
         if action == "review":
             k = g["candidate"]
-            if c.execute("select 1 from actions where sid=? and action='review' and bucket=?", (s, k["id"])).fetchone(): return gate("claimed")
+            if c.execute("""select 1 from actions where sid=? and action='review' and id is not ?
+                            and (bucket=? or (goal=? and status in ('claimed','dispatching')))""",
+                         (s, own, k["id"], g["spec"]["id"])).fetchone(): return gate("claimed")
             if g["review"] not in ("cli", "gui-queue"): return None
             rows = [(r["goal"], r["sid"], r["status"], r["ts"]) for r in c.execute("select goal,sid,status,ts from actions where action='review' and json_extract(body,'$.dispatched') is not null")]
             done = ("reviewed", "queued_unverified", "dispatching")
@@ -1182,7 +1325,7 @@ class Store:
             recent = [r[3] for r in rows if r[3] >= day]
             if len(recent) >= limits["review_per_day"]: return gate("budget", min(recent, default=t) + 86400)
             return None
-        if c.execute("select 1 from actions where sid=? and action='resume' and bucket=?", (s, d["incident"]["id"])).fetchone(): return gate("claimed")
+        if c.execute("select 1 from actions where sid=? and action='resume' and bucket=? and id is not ?", (s, d["incident"]["id"], own)).fetchone(): return gate("claimed")
         if d["resumes"] >= limits["resume_per_session"]: return gate("resume-cap")
         rows = c.execute("select status,ts from actions where action='resume' and json_extract(body,'$.dispatched') is not null and (ts>=? or status='dispatching')", (day,)).fetchall()
         if any(r["status"] == "dispatching" for r in rows): return gate("running")
@@ -1194,7 +1337,7 @@ class Store:
         if len(rows) >= limits["resume_per_day"]: return gate("budget", min(r["ts"] for r in rows) + 86400)
         last = max((r["ts"] for r in rows), default=0)
         if t < last + limits["resume_gap_minutes"] * 60: return gate("spacing", last + limits["resume_gap_minutes"] * 60)
-        if not d["incident"]["confirmed"] and self.readable(usage): return gate("unconfirmed")
+        if not d["incident"]["confirmed"]: return gate("unconfirmed")
         return None
 
     def check(self, s, action, goal=None, agents=None):
@@ -1207,44 +1350,59 @@ class Store:
         g = d["goals"].get(goal)
         return gate("untracked") if g is None else self.review_gate(d, g, s, t, agents) or self._budget(c, d, g, s, action, t)
 
-    def claim(self, s, action, goal=None, agents=None):
+    @staticmethod
+    def _monitored(d, action, goal, t):
+        goals = active_goals(d, t)
+        if action == "review": return bool(goals.get(goal, {}).get("monitor"))
+        return any(g["monitor"] and not g["completed"] for g in goals.values())
+
+    def claim(self, s, action, goal=None, agents=None, *, automatic=False, expected=None):
         """Reserve one step. The unique key makes this safe across windows and terminals."""
         with self.tx() as c:
             v, d = self._get(c, s)
+            if expected is not None and v != expected: return None, gate("changed")
             why = self._check(c, s, v, d, action, goal, agents)
             if why: return None, why
             t = self.clock()
+            if automatic and not self._monitored(d, action, goal, t): return None, gate("disabled")
             how = None
             if action == "resume": how = "resume" if self.presence(d, s, agents) == "closed" else "fork"
             bucket = d["goals"][goal]["candidate"]["id"] if action == "review" else d["incident"]["id"]
             q = Claim(new_id(), s, goal, action, how, v, bucket, d)
             c.execute("insert into actions(id,sid,goal,action,bucket,status,ts,body) values(?,?,?,?,?,?,?,?)",
-                      (q.id, s, goal, action, bucket, "claimed", t, j({"pid": os.getpid(), "how": how})))
+                      (q.id, s, goal, action, bucket, "claimed", t, j({"pid": os.getpid(), "how": how, "automatic": automatic})))
             self._event(c, s, "claim-" + action, t, {"id": q.id, "goal": goal})
             return q, None
 
-    def begin(self, q, agents=None):
+    def begin(self, q, agents=None, *, require_listing=False):
         """Check again after slow preflight. Returns the session that will do the work, or None."""
         with self.tx() as c:
             v, d = self._get(c, q.session)
             t = self.clock()
             g = d["goals"].get(q.goal) if d and q.goal else None
-            if q.action == "resume": ok = v == q.version and not self.resume_gate(d, q.session, t, agents)
-            else: ok = bool(g and g["candidate"] and g["candidate"]["id"] == q.bucket and not self.review_gate(d, g, q.session, t, agents))
-            if not ok:
+            row = c.execute("select body from actions where id=? and status='claimed'", (q.id,)).fetchone()
+            if not row: return None
+            body = json.loads(row["body"])
+            if q.action == "resume":
+                ok = (d and v == q.version and not self.resume_gate(d, q.session, t, agents)
+                      and (q.how == "resume") == (self.presence(d, q.session, agents) == "closed"))
+            else:
+                ok = (g and g == q.context["goals"][q.goal] and not self.review_gate(d, g, q.session, t, agents))
+            if (not ok or (require_listing and agents is None)
+                    or (body.get("automatic") and not self._monitored(d, q.action, q.goal, t))
+                    or self._budget(c, d, g, q.session, q.action, t, q.id)):
                 c.execute("delete from actions where id=? and status='claimed'", (q.id,))    # nothing ran, so nothing is used up
                 return None
-            body = json.loads(c.execute("select body from actions where id=?", (q.id,)).fetchone()["body"]) | {"dispatched": t}
+            body["dispatched"] = t
             worker = q.session
             if q.action == "resume":
                 d["resumes"] += 1
                 if q.how == "fork": worker = body["child"] = self._fork(c, q, d, t)
                 else:
-                    for g in d["goals"].values():
-                        if g["candidate"]: g["candidate"]["suspended"] = True
+                    for g in d["goals"].values(): suspend(g)
                     d.update(lease=q.id, pids=[os.getpid()], host="open", phase="active", pending_result=True, incident=None, signals={})
                 self._save(c, q.session, v, d)
-            if c.execute("update actions set status='dispatching',body=? where id=? and status='claimed'", (j(body), q.id)).rowcount != 1:
+            if c.execute("update actions set status='dispatching',ts=?,body=? where id=? and status='claimed'", (t, j(body), q.id)).rowcount != 1:
                 raise Problem("claimed", "already claimed; not retried")
             self._event(c, q.session, "dispatch-" + q.action, t, {"id": q.id, "goal": q.goal, "how": q.how})
             return worker
@@ -1255,7 +1413,7 @@ class Store:
         n = new_session(d["root"], t) | {k: d[k] for k in ("mode", "when_open", "permissions", "model", "max_turns", "external", "announce", "wrapup", "title", "named", "resumes")}
         n.update(parent=q.session, lease=q.id, pids=[os.getpid()], host="open", phase="active", pending_result=True)
         for label, g in active_goals(d, t).items():
-            n["goals"][label] = json.loads(j(g)) | {"candidate": None, "note": None}
+            n["goals"][label] = json.loads(j(g)) | {"candidate": None, "note": None, "completed": False, "allow_flagged": False}
             g.update(enabled=False, monitor=False, moved=child)
         d.update(child=child, incident=None, phase="idle", recovery={"status": "forked", "at": t, "child": child})
         c.execute("insert into sessions values(?,?,?)", (child, 0, j(n)))
@@ -1293,23 +1451,34 @@ class Store:
 
     def finish(self, q, status, detail, verdict=None, again=None):
         """`again`: seconds until the same completion may be tried once more after a passing failure."""
+        if q.action == "review" and verdict == "complete":
+            goal = q.context["goals"][q.goal]
+            try: unchanged = fingerprint(collect(q.context["root"], goal["spec"])) == goal["candidate"]["hashes"]
+            except Problem: unchanged = False
         with self.tx() as c:
             t = self.clock()
             row = c.execute("select body from actions where id=? and status in ('dispatching','claimed')", (q.id,)).fetchone()
             if not row: return
+            if q.action == "review":
+                v, d = self._get(c, q.session)
+                g = d and d["goals"].get(q.goal)
+                k = g and g["candidate"]
+                current = bool(k and k["id"] == q.bucket and not k["suspended"] and g["enabled"] and not g["finished"])
+                if verdict == "complete" and (not current or not unchanged):
+                    status, detail, verdict = "hold", {**detail, "reason": "changed"}, None
+                    detail.pop("verdict", None)
+                    if current: suspend(g)
             c.execute("update actions set status=?,body=? where id=?", (status, j(json.loads(row["body"]) | detail | {"ended": t}), q.id))
             self._event(c, q.session, "result-" + q.action, t, {"id": q.id, "goal": q.goal, "status": status})
-            if q.action != "review": return
-            v, d = self._get(c, q.session)
-            g = d and d["goals"].get(q.goal)
-            if not g: return
-            frozen, k = q.context["goals"][q.goal]["candidate"], g["candidate"]
+            if q.action != "review" or not current: return status
+            frozen = q.context["goals"][q.goal]["candidate"]
             tries = k.get("tries", 0) if k else 0
             if again and k and k["id"] == q.bucket and tries < 2:
                 k.update(id=new_id(), tries=tries + 1, retry_at=t + again * 3 ** tries)
             g["reviewed"] = {"action": q.id, "status": status, "verdict": verdict, "ts": t, "key": evidence_key(frozen) if status in ("reviewed", "handoff_ready", "queued_unverified") else None}
-            if verdict == "complete" and g["candidate"] and evidence_key(g["candidate"]) == g["reviewed"]["key"]: g.update(finished=t, monitor=False)
+            if verdict == "complete": g.update(finished=t, monitor=False)
             self._save(c, q.session, v, d)
+            return status
 
     # ------------------------------------------------------------ runs of our own
 
@@ -1320,8 +1489,7 @@ class Store:
             if d["lease"] or d["conflict"]: raise Problem("owner", "another run still owns this session")
             if d["host"] == "open": raise Problem("open", "the session appears to be open elsewhere")
             if d["incident"]: raise Problem("quota", "a usage limit is unresolved; wait for the reset or continue by hand")
-            for g in d["goals"].values():
-                if g["candidate"]: g["candidate"]["suspended"] = True
+            for g in d["goals"].values(): suspend(g)
             d.update(lease=token, pids=[os.getpid()], host="open", phase="active", last=t, pending_result=headless)
             return {"lease": token}
         self.update(s, "owner-start", change)
@@ -1333,6 +1501,14 @@ class Store:
             if d and d["lease"] == token:
                 d["pids"].append(pid)
                 self._save(c, s, v, d)
+                self._action_pid(c, token, pid)
+
+    def action_pid(self, token, pid):
+        with self.tx() as c: self._action_pid(c, token, pid)
+
+    @staticmethod
+    def _action_pid(c, token, pid):
+        c.execute("update actions set body=json_set(body,'$.client_pid',?) where id=? and status='dispatching'", (pid, token))
 
     def waiting(self, s, token, until, kind):
         """The official client reports that it waits for a reset in place."""
@@ -1369,6 +1545,11 @@ class Store:
             for row in c.execute("select id,sid,ts,body from actions where status in ('claimed','dispatching')").fetchall():
                 body = json.loads(row["body"])
                 if t - row["ts"] < 60 or alive(body.get("pid")): continue
+                if "dispatched" not in body:
+                    c.execute("delete from actions where id=?", (row["id"],))
+                    self._event(c, row["sid"], "claim-released", t, {"id": row["id"]})
+                    continue
+                if alive(body.get("client_pid")): continue
                 c.execute("update actions set status='uncertain',body=? where id=?", (j(body | {"reason": "process-gone", "ended": t}), row["id"]))
                 self._event(c, row["sid"], "process-gone", t, {"id": row["id"]})
             for row in c.execute("select sid,version,body from sessions").fetchall():
@@ -1385,6 +1566,14 @@ class Store:
                     self._event(c, s, "owner-lost", t, {})
                     changed = True
                 if live:
+                    inc = d["incident"]
+                    if (inc and inc["reset_at"] and t >= inc["reset_at"] and not (inc["progress"] or inc["manual_attempt"] or inc["native_seen"])
+                            and not d["lease"] and live.get("status") == "busy"):
+                        # The client can resume even if its Notification hook wasn't installed at startup.
+                        inc["progress"] = True
+                        d.update(phase="active", recovery={"status": "native-progress", "at": t})
+                        self._event(c, s, "progress-by-list", t, {})
+                        changed = True
                     if not d["agent"]: d["agent"], changed = {"since": t, "missing": None}, True
                     if d["agent"]["missing"]: d["agent"]["missing"], changed = None, True
                     if d["host"] != "open": d["host"], changed = "open", True
@@ -1393,6 +1582,7 @@ class Store:
                     missing = d["agent"]["missing"]
                     if missing is None: d["agent"]["missing"], changed = t, True
                     elif t - missing >= 20:
+                        d["agent"]["missing"] = None
                         d.update(host="ended", phase="quota" if d["phase"] == "quota" else "closed")
                         self._event(c, s, "closed-by-list", t, {})
                         changed = True

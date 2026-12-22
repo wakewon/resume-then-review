@@ -44,15 +44,18 @@ async function installation(prefix) {
   } catch { return null; }
 }
 
-function environment(parent, key) {
+function environment(parent, key, config) {
   const env = {...parent};
-  for (const name of Object.keys(env)) if (/^(WATCH_|ANTHROPIC_|OPENAI_|CLAUDE_CODE_(OAUTH_TOKEN|USE_)|PYTHON|ELECTRON_RUN_AS_NODE$)/.test(name)) delete env[name];
+  for (const name of Object.keys(env)) if (/^(WATCH_|ANTHROPIC_|OPENAI_|CLAUDE_CODE_(OAUTH_TOKEN|USE_)|PYTHON|ELECTRON_RUN_AS_NODE$)/i.test(name)) delete env[name];
   if (!win) env.PATH = [...new Set([...(env.PATH || '/usr/bin:/bin').split(':'), path.join(home, '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin'])].join(':');
   if (key) env.WATCH_GATEWAY_API_KEY = key;
+  if (key && config) env.WATCH_GATEWAY_CONFIG = JSON.stringify(config);
   return env;
 }
 
-const argv = (at, ...args) => ['-E', '-s', at.tool, '--home', at.home, ...args];
+// VS Code speaks UTF-8 over pipes even when Windows uses a legacy console code page.
+const pythonFlags = ['-E', '-s', '-X', 'utf8'];
+const argv = (at, ...args) => [...pythonFlags, at.tool, '--home', at.home, ...args];
 
 // One request to the command line part. Arguments travel on stdin, never on the command line; no shell is involved.
 function call(at, op, args = {}, key) {
@@ -69,9 +72,11 @@ function call(at, op, args = {}, key) {
 Object.assign(text.PROBLEM, {'no-python': '找不到安装时使用的 Python，请重新安装命令行部分。', 'no-answer': '命令行部分没有正常返回。重试还是不行的话，请重新安装它。'});
 
 // A step may run for hours, so it is its own process and survives a window reload. Its result is in the state directory.
-function dispatch(at, item, key, done) {
+function dispatch(at, item, key, done, config) {
+  // The CLI will reject the key if another window changed the saved gateway in the meantime.
+  if (key && !config) throw new Error('网关配置已变化，请刷新后重试。');
   const child = spawn(at.python, argv(at, 'dispatch', item.session, '--action', item.action, ...(item.goal ? ['--goal', item.goal] : [])),
-    {cwd: home, env: environment(process.env, key), detached: true, stdio: 'ignore', windowsHide: true});
+    {cwd: home, env: environment(process.env, key, config), detached: true, stdio: 'ignore', windowsHide: true});
   child.once('error', done);
   child.once('exit', done);
   child.unref();
@@ -92,7 +97,7 @@ async function pythons(old) {
 async function findPython(old) {
   for (const name of await pythons(old)) {
     if (path.isAbsolute(name)) { try { await fs.access(name); } catch { continue; } }
-    const found = await new Promise(resolve => execFile(name, ['-E', '-s', '-c', 'import sys;print(sys.executable if sys.version_info>=(3,10) and sys.prefix==sys.base_prefix else "")'],
+    const found = await new Promise(resolve => execFile(name, [...pythonFlags, '-c', 'import sys;print(sys.executable if sys.version_info>=(3,10) and sys.prefix==sys.base_prefix else "")'],
       {timeout: 10000, windowsHide: true}, (err, out) => resolve(err ? '' : out.trim())));
     if (found) return found;
   }
@@ -102,7 +107,7 @@ text.PROBLEM['python-missing'] = '需要 Python 3.10 或更新，没有找到。
 
 async function install(folder, prefix, old) {
   const python = await findPython(old);
-  return new Promise((resolve, reject) => execFile(python, ['-E', '-s', path.join(folder, 'install.py'), '--prefix', prefix.replace(/^~(?=$|[\\/])/, home)],
+  return new Promise((resolve, reject) => execFile(python, [...pythonFlags, path.join(folder, 'install.py'), '--prefix', prefix.replace(/^~(?=$|[\\/])/, home)],
     {cwd: home, env: environment(process.env), timeout: 120000, windowsHide: true}, (err, out, stderr) => {
       if (err) return reject(new Error('安装没有完成：' + (stderr.trim().split('\n').pop() || err.message).replace(/^install: /, '').slice(0, 300)));
       resolve(JSON.parse(out));

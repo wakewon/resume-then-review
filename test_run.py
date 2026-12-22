@@ -108,6 +108,18 @@ class Clients(Base):
 
 
 class Resume(Clients):
+    def test_successful_client_exit_with_a_quota_checkpoint_is_partial(self):
+        self.limited()
+        self.reading()
+        msg = "本次用量已到上限，我先停在这里。"
+        self.claude(steps=[{"hook": "Stop", "fields": {"last_assistant_message": msg, "stop_hook_active": False,
+                                                      "background_tasks": [], "session_crons": []}}, OK | {"result": msg}])
+        result = run.dispatch(self.store, A, "resume")
+        self.assertEqual((result["status"], result["reason"]), ("partial", "limited"))
+        self.assertEqual((self.why(), self.why("resume")), ("quota", "no-reset"))
+        self.assertEqual(run.overview(self.store)["attention"][0]["code"], "reported-limit")
+        self.assertFalse(self.g()["completed"])
+
     def test_success(self):
         self.limited(permissions="edit")
         self.claude(usage={"result": self.usage_text(3, 40)}, steps=[{"file": "proof.txt", "data": "rows=1\n"},
@@ -151,7 +163,7 @@ class Resume(Clients):
             self.store.limits(resume_gap_minutes=1)
             self.now = time.time() + 61
             self.store.update(A, "test", lambda d, t: (d["incident"].update(reset_at=t - 900, seen=t - 1000, confirmed=t), None)[1])
-            self.store.usage_reading({"five_hour": {"used": 1, "resets_at": self.now + 9999}})
+            self.reading(five=1, week=1)
 
     def test_paid_credits_need_permission(self):
         reset = int(time.time()) + 7200
@@ -295,6 +307,26 @@ class Stream(Clients):
 
 
 class Usage(Clients):
+    def test_simultaneous_reset_queries_share_one_reading(self):
+        self.limited()
+        self.claude(usage={"result": self.usage_text(1, 40)}, usage_delay=.3)
+        d = self.d()
+        threads = [threading.Thread(target=run.refresh_usage, args=(self.store, [d])) for _ in range(5)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        self.assertEqual([x["text"] for x in self.calls()], ["/usage"])
+        self.assertEqual(self.why("resume"), "ready")
+
+    def test_auto_dispatch_with_no_list_stops_before_a_resume(self):
+        self.limited()
+        self.reading()
+        for lists in ([None], [{}, None]):
+            with mock.patch.object(run, "agents", side_effect=lists):
+                result = run.dispatch(self.store, A, "resume", automatic=True)
+                self.assertIn(result["code"], ("no-list", "changed"))
+                self.assertEqual(self.calls(), [])
+                self.assertEqual(self.record("resume"), (None, {}))
+
     def test_parse(self):
         now = dt.datetime(2026, 12, 22, 21, 30, tzinfo=dt.timezone(dt.timedelta(hours=8))).timestamp()
         got = run.parse_usage(USAGE, now)
@@ -339,6 +371,22 @@ class Usage(Clients):
 
 
 class Review(Clients):
+    def test_gateway_changed_in_another_window(self):
+        config = {"model": "example", "provider": "anthropic", "base": "https://one.example/v1", "auth": "bearer"}
+        self.store.put("judge", config | {"base": "https://two.example/v1"})
+        for binding in [json.dumps(config), "not json"]:
+            with mock.patch.dict(os.environ, {"WATCH_GATEWAY_CONFIG": binding}), mock.patch("judge_gateway.classify") as classify:
+                with self.problem("judge-missing"): run.prejudge(self.store, {})
+                classify.assert_not_called()
+
+    def test_goal_credentials_block_before_precheck(self):
+        self.enroll(goals=[goal(title="sk-ant-" + "a1" * 20)], rules={"judge": True})
+        self.stop(goal())
+        self.now += 601
+        with mock.patch.object(run, "prejudge") as judge:
+            self.assertEqual(run.dispatch(self.store, A, "review", "toy")["reason"], "credential")
+            judge.assert_not_called()
+
     def test_complete(self):
         self.finished()
         result = run.dispatch(self.store, A, "review", "toy")
@@ -448,6 +496,14 @@ class Review(Clients):
 
 
 class Loop(Clients):
+    def test_preview_and_single_session_do_not_take_the_global_lease(self):
+        self.finished()
+        self.store.runner("window")
+        run.poll(self.store)
+        self.assertEqual(self.calls(), [])
+        self.assertTrue(run.poll(self.store, "terminal", only=A)["mine"])
+        self.assertEqual(self.store.meta("runner")["id"], "window")
+
     def test_poll_and_overview(self):
         self.finished()
         self.assertEqual(run.overview(self.store)["ready"], [{"session": A, "action": "review", "goal": "toy"}])
@@ -518,6 +574,20 @@ class Loop(Clients):
         todo = run.overview(self.store)["attention"]
         self.assertEqual([(x["code"], x["why"]) for x in todo], [("continue", "observe")])
 
+    def test_open_session_gets_ten_minutes_for_native_resume(self):
+        self.enroll(mode="managed")
+        self.limit()
+        live = {A: {"status": "idle"}}
+        reset = self.d()["incident"]["reset_at"]
+        self.now = reset + w.GRACE
+        self.reading()
+        view = run.overview(self.store, live)
+        self.assertEqual((view["attention"], view["next_due"]), ([], reset + w.NATIVE_FIRST))
+        self.now = view["next_due"]
+        self.assertEqual(run.overview(self.store, live)["attention"][0]["why"], "open")
+        self.store.reap({A: {"status": "busy"}})
+        self.assertEqual(run.overview(self.store, live)["attention"], [])
+
     def test_terminal_loop(self):
         self.finished(rules={"monitor": False})
         said = []
@@ -533,6 +603,20 @@ class Loop(Clients):
 
 
 class Hooks(Clients):
+    def test_windows_commands_are_identifiable_and_keep_quotes(self):
+        command = r"& 'C:\Program Files\python.exe' '-E' '-s' 'C:\Users\测试\watch.py' '--home' 'C:\O''Brien\state' 'hook' 2>$null; exit 0"
+        self.assertTrue(setup.OURS.search(command))
+        self.assertEqual(setup.command_home(command), r"C:\O'Brien\state")
+        self.assertFalse(setup.OURS.search(command.replace("watch.py", "unrelated-watch.py")))
+
+    def test_hook_preview_is_bound_to_file_and_operation(self):
+        other = self.tmp / "other"
+        other.mkdir()
+        plan = setup.hooks_plan(self.root, self.store.home)
+        with self.problem("settings-changed"): setup.hooks_apply(other, self.store.home, expect=plan["expect"])
+        with self.problem("settings-changed"): setup.hooks_apply(self.root, self.store.home, remove=True, expect=plan["expect"])
+        self.assertFalse((other / setup.SETTINGS).exists())
+
     def git(self, folder, *args): subprocess.run(["git", "-C", str(folder), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], check=True, capture_output=True)
 
     def repo(self):
@@ -601,6 +685,17 @@ class Hooks(Clients):
         file.unlink()
         file.symlink_to(self.tmp / "x")
         with self.problem("settings-link"): setup.hooks_plan(self.root, self.store.home)
+
+    def test_linked_exclude_does_not_leave_an_unignored_setting(self):
+        self.repo()
+        target = self.tmp / "elsewhere"
+        target.write_text("")
+        exclude = self.root / ".git/info/exclude"
+        exclude.unlink(missing_ok=True)
+        exclude.symlink_to(target)
+        with self.problem("settings-link"): setup.hooks_apply(self.root, self.store.home)
+        self.assertFalse((self.root / setup.SETTINGS).exists())
+        self.assertEqual(target.read_text(), "")
 
     def shell(self, event, home=None, **x):
         command = setup.make_hooks(home or self.store.home)["hooks"][event][0]["hooks"][0]["command"]
@@ -686,6 +781,37 @@ class Tools(Clients):
 
 
 class Command(Clients):
+    def test_adopt_existing_without_goal_injection_or_review(self):
+        self.now = time.time()
+        self.assertEqual(self.call("track-limits", A, "--monitor", "--title", "论文").returncode, 0)
+        self.assertIsNone(self.hook("UserPromptSubmit", prompt="continue"))
+        self.stop(text="Quoted notice: 5-hour limit · resets 3pm\n" + w.marker(w.LIMIT_GOAL))
+        self.now += 6000
+        self.assertEqual(self.why(goal="limits"), "tracking")
+        self.assertIsNone(self.g("limits")["candidate"])
+        self.assertIsNone(self.d()["incident"])
+        self.assertEqual(run.overview(self.store)["ready"], [])
+        self.assertEqual(self.call("track-limits", A, "--mode", "managed").returncode, 2)
+        self.assertEqual(self.d()["mode"], "observe")
+
+    def test_historical_limit_must_still_be_current(self):
+        self.now = time.time()
+        when = dt.datetime.fromtimestamp(self.now + 3600).strftime("%H:%M")
+        args = ["track-limits", A, "--monitor", "--mode", "managed", "--all-external-jobs-tracked",
+                "--last-active", w.utc(self.now - 60), "--limit-notice"]
+        self.assertEqual(self.call(*args, "All done!").returncode, 2)
+        self.claude(agents=[{"sessionId": A, "cwd": str(self.root), "status": "waiting", "waitingFor": "input needed"}])
+        self.assertEqual(self.call(*args, "5-hour limit · resets " + when).returncode, 2)
+        self.claude(agents=[{"sessionId": A, "cwd": str(self.root), "status": "idle"}])
+        self.assertEqual(self.call(*args, "5-hour limit · resets " + when).returncode, 0)
+        self.assertEqual(self.why("resume"), "grace")
+        self.now = self.d()["incident"]["reset_at"] + w.GRACE
+        self.reading()
+        self.assertEqual(self.why("resume", agents=run.agents()), "open")
+        self.store.reap({A: {"status": "busy"}})
+        self.hook("SessionEnd")
+        self.assertEqual(self.why("resume", agents={}), "native")
+
     def call(self, *args, text="", home=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith("COV")}
         return subprocess.run([sys.executable, "-B", str(HERE / "watch.py"), "--home", str(home or self.store.home), *args], input=text, capture_output=True, text=True, timeout=60, env=env, cwd=self.root)

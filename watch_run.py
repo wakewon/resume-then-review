@@ -74,7 +74,11 @@ def agents():
         if not isinstance(r, dict) or not isinstance(r.get("sessionId"), str): continue
         state = {"working": "busy", "blocked": "waiting"}.get(r.get("state"))       # background sessions between two steps
         if r.get("pid") or r.get("status") or state:
-            live[r["sessionId"]] = {k: r.get(k) for k in ("cwd", "kind", "name", "startedAt", "waitingFor")} | {"status": state or r.get("status") or "idle"}
+            status = state or ("waiting" if r.get("waitingFor") else r.get("status")) or "unknown"
+            rank = {"busy": 3, "waiting": 2, "idle": 0}
+            old = live.get(r["sessionId"])
+            if old and rank.get(old["status"], 1) >= rank.get(status, 1): continue
+            live[r["sessionId"]] = {k: r.get(k) for k in ("cwd", "kind", "name", "startedAt", "waitingFor")} | {"status": status}
     return live
 
 
@@ -123,14 +127,25 @@ def usage_due(usage, limits, sessions, t):
     for d in sessions:
         if not d["enabled"] or not core.active_goals(d, t): continue
         inc = d["incident"]
-        if inc and not (inc["native_seen"] or inc["manual_attempt"] or inc["progress"]):
+        if inc and not (inc["native_seen"] or inc["manual_attempt"] or inc["progress"] or inc["auto_blocked"]):
             reset = inc["reset_at"] or inc["reset_observed"]
-            if reset is None and at < inc["seen"]: return "limited"
+            if reset is None and not inc["confirmed"] and not inc.get("checked"): return "limited"
             if reset and t >= reset + GRACE and not inc["confirmed"]: return "reset"
         elif d["wrapup"] and not inc:
             if d["phase"] == "idle" and at < d["last"] and t - at >= 600: return "stopped"
             if d["phase"] == "active" and t - d["last"] < 7200 and t - at >= (1800 if used < 50 else 900 if used < 75 else 360): return "working"
     return None
+
+
+def refresh_usage(store, sessions):
+    """Reserve an automatic reading across all watchers before starting the slow client."""
+    with store.tx() as c:
+        t = store.clock()
+        if (store._meta(c, "usage-reserved") or 0) > t: return
+        if not usage_due(store._meta(c, "usage") or {}, store._limits(c), sessions, t): return
+        store._put(c, "usage-reserved", t + 120)
+    try: read_usage(store)
+    finally: store.put("usage-reserved", None)
 
 
 # ---------------------------------------------------------------- one bounded client run
@@ -160,14 +175,19 @@ def stream(argv, cwd, text, on_event, seconds, stopping=None, extra=None, starte
         with contextlib.suppress(OSError):
             proc.stdin.write(text.encode("utf-8"))
         with contextlib.suppress(OSError): proc.stdin.close()
+    cancelled = threading.Event()
+    def send(line):
+        while not cancelled.is_set():
+            try: lines.put(line, timeout=.5); return
+            except queue.Full: pass
     def read():
         whole = True
-        with contextlib.suppress(OSError, ValueError):
-            while raw := proc.stdout.readline(core.MAX_IN):
+        with proc.stdout, contextlib.suppress(OSError, ValueError):
+            while not cancelled.is_set() and (raw := proc.stdout.readline(core.MAX_IN)):
                 complete = raw.endswith(b"\n")
-                if whole and complete: lines.put(raw)
+                if whole and complete: send(raw)
                 whole = complete                     # drop every piece of an oversized line
-        lines.put(b"")
+        send(b"")
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
     threading.Thread(target=feed, daemon=True).start()
@@ -195,9 +215,9 @@ def stream(argv, cwd, text, on_event, seconds, stopping=None, extra=None, starte
         try: return proc.wait(15), None
         except subprocess.TimeoutExpired: return None, "time"
     finally:
+        cancelled.set()
         end_process(proc)
         reader.join(2)
-        if not reader.is_alive(): proc.stdout.close()       # closing under a blocked reader would hang
 
 
 # ---------------------------------------------------------------- Claude Code
@@ -271,11 +291,14 @@ def run_claude(store, s, token, argv, cwd, text, seconds, stopping=None, stderr=
     facts = {"turns": r.get("num_turns"), "exit": code}
     denied = sorted({str(x.get("tool_name"))[:60] for x in r.get("permission_denials") or () if isinstance(x, dict)})
     if denied: facts["denied"] = denied
-    if ended == "stopped" and seen["paid"]:          # treat it like the limit it is, so the session goes on after the reset
+    if seen["paid"]:          # even a very short run may finish before the next periodic stop check
         if not store.get(s)[1]["incident"]: store.hook({"hook_event_name": "StopFailure", "session_id": s, "error": "rate_limit"}, token)
         return False, facts | {"reason": "paid"}
     if ended: return False, facts | {"reason": ended}
-    if code == 0 and valid_result(r, s): return True, facts
+    if code == 0 and valid_result(r, s):
+        if (store.get(s)[1]["incident"] or {}).get("cause") == "reported":
+            return False, facts | {"reason": "limited"}
+        return True, facts
     message = r.get("result") if isinstance(r.get("result"), str) else ""
     if r.get("subtype") == "error_max_turns": return False, facts | {"reason": "max-turns"}
     if core.limit_message(message, store.clock())[2] or store.get(s)[1]["incident"]:
@@ -290,27 +313,32 @@ def need_claude():
     if client_version("claude") < MIN_CLAUDE: raise Problem("old-claude", "Claude Code 2.1.335 or later is needed")
 
 
-def resume(store, s, live=True):
+def resume(store, s, live=True, *, automatic=False):
     """Continue one session after its limit reset, if every gate agrees now."""
     s, listing = sid(s), agents()
+    if automatic and listing is None: raise Problem("no-list", "cannot confirm this session is closed")
     store.reap(listing)
     why = store.check(s, "resume", agents=listing)
     if live and why and why["code"] == "unconfirmed" and store.clock() > (store.meta("usage", {}).get("tried") or 0) + 120:
         # Ask the client itself before spending an attempt: right after waking up, network and sign-in may not be back.
-        read_usage(store)
+        refresh_usage(store, [store.get(s)[1]])
         why = store.check(s, "resume", agents=listing)
     if why or not live: return why or gate("ready")
     need_claude()
     if not signed_in("claude"): return gate("login", client="claude")
-    _, d = store.get(s)
-    q, why = store.claim(s, "resume", agents=listing)
+    cli = locate("claude")
+    q, why = store.claim(s, "resume", agents=listing, automatic=automatic)
     if why: return why
-    worker = store.begin(q, agents())
+    d = q.context
+    fresh = agents()
+    store.reap(fresh)  # remember even a short native continuation observed only by this check
+    worker = store.begin(q, fresh, require_listing=automatic)
     if not worker: return gate("changed")
-    folder = core.private(store.home / "runs" / q.id)
-    cli, copy = locate("claude"), ["--fork-session", "--session-id", worker] if worker != s else []
+    folder = store.home / "runs" / q.id
+    copy = ["--fork-session", "--session-id", worker] if worker != s else []
     status, success, facts = None, False, {"reason": "interrupted"}
     try:
+        core.private(folder)
         success, facts = run_claude(store, worker, q.id, [cli, *claude_args(d, True), "--resume", s, *copy], d["root"],
                                     resume_prompt(d, q.context["incident"]), RUN_SECONDS, lambda: store.stopping(q.id), folder / "stderr.txt")
     except OSError:
@@ -391,7 +419,7 @@ def prepare_packet(store, q):
     files = core.collect(q.context["root"], spec)
     if core.fingerprint(files) != k["hashes"]: raise Problem("changed", "evidence changed after the completion line")
     if not g["allow_flagged"]:
-        for name, data in [("final reply", k["response"].encode()), *files.items()]:
+        for name, data in [("goal", j(spec).encode()), ("final reply", k["response"].encode()), *files.items()]:
             if core.CREDENTIAL.search(data.decode("utf-8", "replace")):
                 raise Problem("credential", "review material seems to contain a credential", file=name)
     packet = store.home / "review-inbox" / q.id
@@ -461,7 +489,8 @@ def codex_review(store, q, packet):
             error = x.get("error") if isinstance(x.get("error"), dict) else x
             seen["failed"] = seen["failed"] or kind == "turn.failed"
             seen["message"] = str(error.get("message") or "")[:2000]
-    code, ended = stream(codex_args(cli, packet, strong), packet, REVIEW, on_event, REVIEW_SECONDS, lambda: store.stopping(q.id), stderr=packet / "codex-stderr.txt")
+    code, ended = stream(codex_args(cli, packet, strong), packet, REVIEW, on_event, REVIEW_SECONDS, lambda: store.stopping(q.id),
+                         started=lambda pid: store.action_pid(q.id, pid), stderr=packet / "codex-stderr.txt")
     facts = {"backend": "cli", "packet": str(packet), "isolation": "packet-only" if strong else "read-only-sandbox"}
     with contextlib.suppress(Problem): facts["thread"] = sid(seen["thread"])
     if ended: return "uncertain" if ended == "time" else "stopped", facts | {"reason": ended}, None
@@ -490,24 +519,32 @@ def queue_review(store, q, packet, thread):
 def prejudge(store, payload, config=None):
     """Optional second opinion on the final wording. It can only hold a review back."""
     import judge_gateway as gateway
-    config = config or (gateway.configure(**store.meta("judge")) if store.meta("judge") else None)
+    if config is None:
+        saved = store.meta("judge")
+        bound = os.environ.get("WATCH_GATEWAY_CONFIG")
+        if bound is not None:
+            try: matches = json.loads(bound) == saved
+            except ValueError: matches = False
+            if not matches: raise Problem("judge-missing", "gateway changed before dispatch")
+        config = gateway.configure(**saved) if saved else None
     if config is None: raise Problem("judge-missing", "the pre-check is on but no gateway is set up")
     try: label = gateway.classify(config, payload)
     except gateway.GatewayError as ex: raise Problem("judge-failed", str(ex)[:200]) from None
     if label != "COMPLETE": raise Problem("judge-veto", "the pre-check does not read the reply as fully finished", label=label)
 
 
-def review(store, s, goal=None, live=True, judge=None):
+def review(store, s, goal=None, live=True, judge=None, *, automatic=False):
     """Hand one finished goal to the chosen reviewer, if every gate agrees now."""
     s, listing = sid(s), agents()
     store.reap(listing)
-    goal, g = store.pick_goal(store.get(s)[1], goal)
+    version, d = store.get(s)
+    goal, g = store.pick_goal(d, goal)
     why = store.check(s, "review", goal, listing)
     if why or not live: return why or gate("ready")
     backend = g["review"]
     if backend == "cli" and not signed_in("codex"): return gate("login", client="codex")
     if backend == "gui-queue": locate("codex")
-    q, why = store.claim(s, "review", goal, listing)
+    q, why = store.claim(s, "review", goal, listing, automatic=automatic, expected=version)
     if why: return why
     status, facts, again, verdict = "uncertain", {"reason": "interrupted"}, None, None
     try:
@@ -530,7 +567,8 @@ def review(store, s, goal=None, live=True, judge=None):
             again = 300 if ex.code in ("judge-failed", "client-start", "client-timeout", "codex-queue", "verdict") else None
         except OSError as ex: status, facts = "failed", {"reason": "client-start", "error": type(ex).__name__}
     finally:
-        if status: store.finish(q, status, facts, verdict, again)
+        if status and store.finish(q, status, facts, verdict, again) == "hold" and verdict == "complete":
+            status, facts = "hold", {"reason": "changed"}
     return {"code": "done", "status": status} | facts
 
 
@@ -547,11 +585,14 @@ def attention(d, view, t, readable=True):
     out, inc, goals = [], d["incident"], view["goals"]
     def add(code, **k): out.append({"code": code, "session": view["session"]} | k)
     if not d["enabled"]: return out
-    if inc and goals and not d["lease"]:
+    if inc and goals and not d["lease"] and not (inc["native_seen"] or inc["manual_attempt"] or inc["progress"]):
         why, reset = view["resume"]["code"], inc["reset_at"] or inc["reset_observed"]
-        if inc["auto_blocked"]: add("native-stopped")
+        if inc.get("needs_input"): add("checkpoint-input")
+        elif inc["cause"] == "reported" and not reset: add("reported-limit")
+        elif inc["auto_blocked"]: add("native-stopped")
         elif not reset and why == "no-reset" and t - inc["seen"] > 900: add("reset-unknown")
-        elif reset and t >= reset + GRACE and (inc["confirmed"] or not readable) and why not in (
+        elif reset and t >= reset + GRACE and not inc["confirmed"] and not readable: add("usage-unknown")
+        elif reset and t >= reset + (core.NATIVE_FIRST if view["presence"] in ("idle", "busy") else GRACE) and inc["confirmed"] and why not in (
                 "ready", "native", "native-first", "grace", "cooldown", "running", "spacing", "used-up", "unconfirmed"):
             add("continue", why=why, since=reset, key=inc["id"])
     for b in d["blocked"].values(): add("blocked", goal=b["goal"], step=b["action"], why=b["code"], client=b.get("client"), at=b["at"])
@@ -560,7 +601,7 @@ def attention(d, view, t, readable=True):
     if d["conflict"]: add("conflict")
     run = next((r for r in view["runs"] if r["action"] == "resume"), None)
     if (run and run["status"] not in ("claimed", "dispatching") and not inc and not d["lease"] and d["phase"] in ("closed", "error")
-            and d["last"] <= (run.get("ended") or run["ts"]) + 5 and any(g["enabled"] and not g["finished"] and not g["completed"] for g in goals)):
+            and d["last"] <= (run.get("ended") or run["ts"]) + 5 and any(g["review"] != "none" and g["enabled"] and not g["finished"] and not g["completed"] for g in goals)):
         add("unfinished", action=run["id"])            # our run is over, nobody has come back to it, and a goal is still open
     for g in goals:
         label, code = g["id"], g["gate"]["code"]
@@ -614,7 +655,9 @@ def overview(store, listing=None, me=None):
                 if g["monitor"] and why["code"] == "ready": start("review", label)
                 if g["monitor"] and why["until"]: due.append(why["until"])
             if d["incident"] and (d["incident"]["reset_at"] or 0) + GRACE > t: due.append(d["incident"]["reset_at"] + GRACE)
-            if any(g["monitor"] for g in core.active_goals(d, t).values()):
+            if d["incident"] and d["incident"]["reset_at"] and view["presence"] != "closed":
+                due.append(d["incident"]["reset_at"] + core.NATIVE_FIRST)
+            if any(g["monitor"] and not g["completed"] for g in core.active_goals(d, t).values()):
                 if resume_gate["code"] == "ready": start("resume")
                 if resume_gate["until"]: due.append(resume_gate["until"])
             todo += attention(d, view, t, store.readable(meta.get("usage") or {}))
@@ -629,30 +672,33 @@ def overview(store, listing=None, me=None):
             "today": {a: sum(x == a for x, _ in day) for a in ("resume", "review")}, "runner": meta.get("runner"), "judge": meta.get("judge")}
 
 
-def poll(store, me=None, label=None):
+def poll(store, me=None, label=None, *, only=None):
     """What an open window does on each wake-up. Only the window holding the runner lease takes readings or gets work to start."""
     with store.tx(False) as c: sessions = [json.loads(r["body"]) for r in c.execute("select body from sessions")]
     t = store.clock()
     tracked = [d for d in sessions if d["enabled"] and (d["lease"] or core.active_goals(d, t))]
     listing = agents() if tracked else None
     store.reap(listing)
-    mine = store.runner(me, label)[0] if me else False
+    mine = True if only else store.runner(me, label)[0] if me else False
+    tracked = [d for d in tracked if any(g["monitor"] for g in core.active_goals(d, t).values())] if not only else [store.get(only)[1]]
     due = usage_due(store.meta("usage") or {}, store.limits(), tracked, t)
-    if mine and due: read_usage(store)
+    if mine and due: refresh_usage(store, tracked)
     view = overview(store, listing, me)
     view["mine"] = mine
     if not mine:
         if me and (view["ready"] or due):         # take over soon if the window that should do this is gone
-            view["next_due"] = min(view["next_due"] or 1e12, view["runner"]["beat"] + core.RUNNER_TTL)
+            takeover = view["runner"]["beat"] + core.RUNNER_TTL if view["runner"] else t
+            view["next_due"] = min(view["next_due"] or 1e12, takeover)
         view["ready"] = []
     return view
 
 
-def dispatch(store, s, action, goal=None, live=True, judge=None):
+def dispatch(store, s, action, goal=None, live=True, judge=None, *, automatic=False):
     """One step from gate to record. Problems found before anything started are returned as a gate-like answer."""
     trouble = None
     try:
-        result = resume(store, s, live) if action == "resume" else review(store, s, goal, live, judge)
+        result = (resume(store, s, live, automatic=automatic) if action == "resume"
+                  else review(store, s, goal, live, judge, automatic=automatic))
         if result["code"] == "login": trouble = {k: v for k, v in result.items() if k in ("code", "client")}
     except Problem as ex:
         result = {"code": ex.code, "text": str(ex), "until": None} | ex.detail
@@ -672,11 +718,11 @@ def watch(store, only=None, live=False, interval=30, judge=None, tell=print):
     """Terminal version of the extension's loop. `only`: one session the user named, regardless of its monitor switches."""
     me, busy, told = new_id(), {}, {}
     def work(item):
-        result = dispatch(store, item["session"], item["action"], item["goal"], True, judge)
+        result = dispatch(store, item["session"], item["action"], item["goal"], True, judge, automatic=only is None)
         tell(item | {"result": result})
     try:
         while not STOP.is_set():
-            view = poll(store, me, "terminal")
+            view = poll(store, me if live else None, "terminal", only=only if live else None)
             for x in view["sessions"]:
                 if only not in (None, x["session"]): continue
                 state = {"resume": x["resume"]["text"]} | {g["id"]: g["gate"]["text"] for g in x["goals"]}

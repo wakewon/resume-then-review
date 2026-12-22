@@ -189,10 +189,46 @@ test('a session is continued after its limit reset', async t => {
   assert.equal(call.cwd, w.root);
 });
 
+test('pause in a second window also stops work queued before the CLI starts', async t => {
+  const w = await world(t);
+  const one = await w.window({before: f => f.context.globalState.update('consent', 1)}), two = await w.window({name: 'two'});
+  const items = [A, B].map(session => ({op: 'enroll', args: {...enroll(), session, root: w.root}}));
+  assert.deepEqual((await one.page('batch', {items})).value, []);
+  // Hold just the spawn. Once released, both real dispatch processes see the same paused database.
+  const dispatch = core.dispatch, queued = [];
+  t.mock.method(core, 'dispatch', (at, item, key, done, config) => {
+    queued.push({item, release: () => new Promise(resolve => dispatch(at, item, key, () => { done(); resolve(); }, config))});
+  });
+  w.hook('Stop', {last_assistant_message: LINE, stop_hook_active: false, background_tasks: [], session_crons: []});
+  w.hook('StopFailure', {session_id: B, error: 'rate_limit'});
+  w.hook('SessionEnd', {session_id: B, reason: 'other'});
+  w.change(`
+st.update(A, "test", lambda d, now: (d.update(last=t - 90), d["goals"]["toy"]["candidate"].update(since=t - 90), None)[2])
+st.update("${B}", "test", lambda d, now: d["incident"].update(reset_at=t - 400, seen=t - 900))
+st.usage_reading({"five_hour": {"used": 2, "resets_at": t + 9000}, "seven_day": {"used": 5, "resets_at": t + 86400}})
+`);
+  await Promise.all([one.host.look(), two.host.look()]);
+  await until('both steps queued', () => queued.length === 2);
+  assert.deepEqual(queued.map(x => x.item.action).sort(), ['resume', 'review']);
+  assert.equal(two.view().mine, false);
+  await two.api.commands.executeCommand('sessionWatch.pauseAll');
+  await Promise.all(queued.map(x => x.release()));
+  await one.host.look();
+  for (const session of one.view().sessions) {
+    assert.equal(session.goals[0].monitor, false);
+    assert.deepEqual(session.runs, []);
+  }
+  assert.equal(fs.existsSync(path.join(w.bin, 'codex.log')), false);
+  const log = path.join(w.bin, 'claude.log');
+  assert.ok(!fs.existsSync(log) || !fs.readFileSync(log, 'utf8').includes('--resume'));
+});
+
 test('opening a session respects where it lives', async t => {
   const w = await world(t), one = await w.window();
   const other = path.join(w.dir, 'other');
   fs.mkdirSync(other);
+  one.answers.push([one.api.Uri.file(other)]);
+  assert.equal((await one.page('pick-folder', {})).value, other);
   await one.page('enroll', {...enroll(false), root: w.root});
   await one.page('enroll', {...enroll(false), root: other, session: B});
   await one.page('claude', {session: A, prompt: '继续 A&B'});

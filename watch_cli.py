@@ -152,6 +152,15 @@ def parser():
     x.add_argument("--json", action="store_true")
     x = command("sessions", "list Claude Code sessions that can be tracked")
     x.add_argument("--workspace", type=P)
+    x = command("track-limits", "track an existing local session without injecting goals or sending reviews", True)
+    x.add_argument("--workspace", type=P, default=P.cwd())
+    x.add_argument("--title")
+    x.add_argument("--last-active", help="last confirmed activity as an ISO timestamp with time zone")
+    x.add_argument("--limit-notice", help="only the latest, still unresolved official limit notice for this session")
+    x.add_argument("--monitor", action="store_true", help="enable monitoring")
+    x.add_argument("--mode", choices=core.MODES, default="observe", help="managed may start the official client and spend subscription quota")
+    x.add_argument("--permissions", choices=core.PERMISSIONS, default="readonly")
+    x.add_argument("--all-external-jobs-tracked", action="store_true")
     x = command("enroll", "track goals for a session", True)
     x.add_argument("--workspace", type=P, default=P.cwd())
     x.add_argument("--goal", type=P, action="append", required=True, help="goal file; repeat for several goals")
@@ -234,6 +243,18 @@ def main(argv=None):
     elif a.cmd == "sessions":
         for x in setup.sessions(st, a.workspace and a.workspace.resolve())["sessions"]:
             print(f"{x['session']}  {x['status'] or 'closed':8}  {'tracked' if x['tracked'] else '':8} {x['title'] or ''}  {x['cwd'] or ''}")
+    elif a.cmd == "track-limits":
+        live = run.agents()
+        if live is None: raise Problem("no-list", "check the official session list first")
+        row = live.get(core.sid(a.session))
+        if row and not setup.same_project(row["cwd"], a.workspace.resolve()):
+            raise Problem("other-project", "session is open in another project")
+        if a.limit_notice and not a.last_active: raise Problem("bad-time", "include the time of the official notice")
+        existing = {"open": bool(row), "at": core.timestamp(a.last_active) if a.last_active else st.clock(), "notice": a.limit_notice}
+        emit(st.enroll(a.session, a.workspace, [core.LIMIT_GOAL], {"review": "none", "monitor": a.monitor},
+                       dict(mode=a.mode, permissions=a.permissions, external=a.all_external_jobs_tracked,
+                            title=a.title or (row or {}).get("name"), announce=False, wrapup=False),
+                       active=bool(row and (row["status"] != "idle" or row["waitingFor"])), existing=existing))
     elif a.cmd == "enroll":
         if a.review == "gui-queue" and not a.confirm_gui_review_readonly: raise Problem("bad-rule", "configure the dedicated GUI reviewer as read-only, then explicitly confirm")
         emit(st.enroll(a.session, a.workspace, [core.load_goal(g) for g in a.goal],
@@ -265,7 +286,7 @@ def main(argv=None):
     elif a.cmd == "doctor": emit(setup.doctor(st))
     elif a.cmd == "purge": emit(setup.purge(st, a.days))
     elif a.cmd == "run-owned": return run.run_owned(st, a.session, a.new, a.prompt, a.confirm_only_owner, a.headless)
-    elif a.cmd == "dispatch": emit(run.dispatch(st, a.session, a.action, a.goal))
+    elif a.cmd == "dispatch": emit(run.dispatch(st, a.session, a.action, a.goal, automatic=True))
     elif a.cmd == "tick": emit(run.tick(st, a.session, a.live, judge))
     elif a.cmd == "watch":
         if a.interval < 10: raise Problem("bad-option", "watch interval must be at least 10 seconds")

@@ -20,7 +20,8 @@ def stop(text):
 def write(path, text, mode):
     tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
     try:
-        tmp.write_text(text, encoding="utf-8")
+        # The Windows launcher already has CRLF. Never translate its LF a second time.
+        tmp.write_text(text, encoding="utf-8", newline="")
         tmp.chmod(mode)
         os.replace(tmp, path)
     finally: tmp.unlink(missing_ok=True)
@@ -28,9 +29,27 @@ def write(path, text, mode):
 
 def old_home(starter):
     """The state directory an earlier starter used, so an update keeps the recorded sessions."""
+    # POSIX shell parsing collapses the two leading backslashes of a UNC path.
+    win = re.search(r'--home "([^"\r\n]+)" %\*', starter)
+    if win: return P(win[1].replace("%%", "%"))
     m = re.search(r"--home (.+)", starter)
     try: return P(os.path.expandvars(shlex.split(m[1])[0])).expanduser() if m else None
     except (ValueError, IndexError): return None
+
+
+def windows_starter(python, tool, home):
+    """Keep cmd.exe percent expansion and delayed expansion out of literal paths."""
+    quote = lambda value: '"' + str(value).replace("%", "%%") + '"'
+    command = f'{quote(python)} -E -s -X utf8 {quote(tool)} --home {quote(home)} %*'
+    lines = ["@echo off", "setlocal DisableDelayedExpansion"]
+    if command.isascii():
+        lines.append(command)
+    else:
+        # cmd.exe decodes each line using the active console code page.
+        lines.extend(['for /f "tokens=2 delims=:" %%C in (\'chcp\') do set "_rtrcp=%%C"',
+                      'chcp 65001 >nul || exit /b 1', command, 'set "_rtrstatus=%errorlevel%"',
+                      'if defined _rtrcp chcp %_rtrcp% >nul', 'exit /b %_rtrstatus%'])
+    return "\r\n".join(lines) + "\r\n"
 
 
 def check(folder):
@@ -76,11 +95,11 @@ def main():
 
     tool, starter_dir = target / "watch.py", starter.parent
     starter_dir.mkdir(parents=True, exist_ok=True)
-    if os.name == "nt": write(starter, f'@"{sys.executable}" -E -s "{tool}" --home "{home}" %*\r\n', 0o755)
+    if os.name == "nt": write(starter, windows_starter(sys.executable, tool, home), 0o755)
     else: write(starter, f"#!/bin/sh\n# Resume Then Review, written by install.py\numask 077\nexec {shlex.join([sys.executable, '-E', '-s', str(tool), '--home', str(home)])} \"$@\"\n", 0o755)
     facts = {"version": version, "python": sys.executable, "tool": str(tool), "home": str(home), "starter": str(starter)}
     write(target / "install.json", json.dumps(facts, ensure_ascii=False, indent=1) + "\n", 0o600)
-    print(json.dumps(facts | {"backup": backup and str(backup)}, ensure_ascii=False))
+    print(json.dumps(facts | {"backup": backup and str(backup)}))
 
 
 if __name__ == "__main__": main()

@@ -91,7 +91,7 @@
 
   const NOTE = {
     'marker-none': '进行中，最近的回复没有宣布完成', 'marker-other': '进行中，最近一次只完成了别的目标', 'marker-broken': '完成行写错了格式', 'no-reply': '最近一次没有文字回复',
-    'reply-large': '完成时的回复太长', 'background-unknown': '没拿到后台任务的状态', scheduled: '宣布完成时还有定时唤醒', background: '宣布完成时还有后台任务在跑',
+    'reply-large': '完成时的回复太长', 'background-unknown': '没拿到后台任务的状态', scheduled: '宣布完成时还有定时唤醒', background: '宣布完成时还有后台任务在跑', decision: '回复还在等确认或已交接，暂不送审',
     'marker-checks': n => '完成行里的验收项对不上' + (n.missing?.length ? '，缺少 ' + n.missing.join('、') : '') + (n.extra?.length ? '，多出 ' + n.extra.join('、') : ''),
   };
   const QUIET_NOTES = ['marker-none', 'marker-other', 'no-reply'];
@@ -125,9 +125,10 @@
     if (!g.monitor && code === 'quota') return '额度用完，监控已暂停，不会自动继续';
     if (!g.monitor && ['ready', 'close', 'quiet', 'idle-unknown', 'again', 'budget', 'running', 'cooldown'].includes(code)) return '已完成，监控已暂停，不会送审';
     switch (code) {
+      case 'tracking': return !g.monitor ? '监控已暂停' : x.needs ? '等待你处理，不会续跑' : x.presence === 'busy' ? '工作中，不会重复启动' : '未收到额度中断，不会续跑';
       case 'ready': return '已完成，马上送审';
       case 'marker': return openText(g, x);
-      case 'quota': return '等额度恢复后继续';
+      case 'quota': return x.resume.code === 'native' ? '已检测到继续，不会重复启动' : x.mode === 'observe' ? '额度恢复后只提醒' : '等待额度和会话状态确认';
       case 'suspended': return '完成之后会话又有新活动，等新的完成行或由你确认';
       case 'close': return '已完成，等会话关闭后送审';
       case 'quiet': return `已完成，到 ${until} 没有新活动就送审`;
@@ -166,17 +167,18 @@
     if (running(x)) return x.waiting ? `自动续跑正在原地等${windowName(x.waiting.kind)}恢复，约 ${clock(x.waiting.until, now)}` : '';
     const i = x.incident, g = x.resume;
     if (!i) return '';
-    const auto = x.goals.some(y => y.monitor), until = clock(g.until, now);
-    const what = i.kind === 'transient' ? '遇到临时限流' : i.cause === 'wrapup' ? `${windowName(i.kind)}快用完，已先收尾` : `${windowName(i.kind)}用完`;
-    const reset = i.reset_at && i.kind !== 'transient' ? (i.reset_at > now ? `，${clock(i.reset_at, now)} 重置` : `，${clock(i.reset_at, now)} 已重置`) : '';
+    const auto = x.goals.some(y => y.monitor && !y.completed), until = clock(g.until, now);
+    const what = i.cause === 'reported' && !i.reset_at ? '回复提到额度中断，工作未完成' : i.kind === 'transient' ? '遇到临时限流' : i.cause === 'wrapup' ? `${windowName(i.kind)}快用完，已先收尾` : `${windowName(i.kind)}用完`;
+    const reset = i.reset_at && i.kind !== 'transient' ? (i.reset_at > now ? `，${clock(i.reset_at, now)} 重置` : i.confirmed ? '，已确认恢复' : '，重置时间已到，尚未确认') : '';
     const say = {
+      tracking: '，仅监控额度，不送审',
       native: '，已经继续过了', open: '，会话还开着，请在原窗口继续', observe: '，恢复后提醒你', 'native-off': '，Claude Code 已停止等待', 'no-reset': '，还没有可靠的重置时间', 'goals-done': '，目标都已完成，不需要继续',
       'resume-cap': '，连续自动续跑次数用完了', external: '，等你确认外部作业的情况', jobs: '，等外部作业结束', deadline: '，有效期已过', conflict: '，另一个窗口也用了这个会话', claimed: '，上次自动续跑没有成功',
     }[g.code];
     if (say) return what + reset + say;
     if (!auto) return what + reset + '，监控已关闭，不会自动继续';
     return what + reset + ({
-      ready: '，马上自动继续', grace: `，约 ${until} 自动继续`, unconfirmed: '，正在确认额度是否恢复', 'native-first': `，先等 Claude Code 自己继续，${until} 仍没动静再接手`,
+      ready: '，马上自动继续', grace: `，约 ${until} 核对额度和会话状态`, unconfirmed: '，正在确认额度是否恢复', 'native-first': `，先等 Claude Code 自己继续，${until} 仍没动静再接手`,
       busy: '，会话正在工作', running: '，等前面的自动续跑结束', spacing: `，${until} 后继续`, budget: `，今天的次数用完了，${until} 后继续`, cooldown: `，约 ${until} 继续`, 'used-up': `，约 ${until} 继续`, owner: '，会话还在终端里开着', clock: '，系统时间倒退了，等它恢复正常',
     }[g.code] ?? `（${g.text}）`);
   }
@@ -206,6 +208,9 @@
     switch (a.code) {
       case 'hooks': return [`Hook ${HOOKS[a.state] || '异常'}，收不到会话事件，监控不会生效。`, a.state === 'gone' ? [] : [['查看并安装 Hook', 'hooks', {root: a.root}]]];
       case 'continue': return [DUE[a.why] || '额度恢复了，可以继续这个会话。', [proceed, ...(a.why === 'open' ? [['以后改为在副本中自动继续', 'fork']] : []), ...(a.why === 'external' ? [['没有外部作业，或都已登记', 'external']] : [])]];
+      case 'usage-unknown': return ['无法确认额度恢复，已暂停续跑。', [['读取额度', 'usage'], go]];
+      case 'reported-limit': return ['回复提到额度中断，工作未完成。尚无官方额度读数佐证，暂不续跑。', [['读取额度', 'usage'], go]];
+      case 'checkpoint-input': return ['额度中断的回复中还有待确认事项或后台任务，请先在原会话核对。', [go]];
       case 'native-stopped': return ['Claude Code 停止了等待，需要你确认下一次重置时间。', [['填写重置时间', 'arm'], go]];
       case 'reset-unknown': return ['遇到额度上限，但没拿到重置时间。', [['读取额度', 'usage'], ['填写重置时间', 'arm']]];
       case 'waiting': return [`会话在等你${NEEDS[a.needs] || '处理'}。`, [go]];
@@ -244,7 +249,7 @@
       case 'claude': case 'codex': return [c.version || '', c.ok ? '' : c.code ? problem(c.code) : c.least ? `自动续跑需要 ${c.least} 或更新` : '读不到版本'];
       case 'claude-login': return [c.ok ? '已登录' : '', c.ok ? '' : '请在终端运行 claude 并登录'];
       case 'codex-login': return [c.ok ? '已登录' : '', c.ok ? '' : '请在终端运行 codex login'];
-      case 'list': return [c.ok ? `正在运行 ${c.count} 个会话` : '', c.ok ? '' : 'Claude Code 没有返回会话列表，将只靠 Hook 判断状态'];
+      case 'list': return [c.ok ? `正在运行 ${c.count} 个会话` : '', c.ok ? '' : 'Claude Code 没有返回会话列表，自动续跑会等待'];
       case 'usage': return [c.at ? `上次读取 ${clock(c.at, now)}` : '还没读过', c.code ? problem(c.code) : ''];
       case 'isolation': return [c.ok ? '审阅时只能读审阅包' : '', c.ok ? '' : '这个版本的 Codex 做不到只读审阅包，默认不送审'];
       case 'hooks': return [HOOKS[c.state] + (c.last ? `，最近事件 ${clock(c.last, now)}` : c.ok ? '，还没收到事件' : ''), c.ok ? '' : '点「查看并安装」处理'];
@@ -262,6 +267,7 @@
 
   const EVENT = {
     enroll: '登记目标', SessionStart: '会话开始', UserPromptSubmit: '收到新消息', Stop: '回复结束', StopFailure: '回复中断', SessionEnd: '会话关闭', Interrupt: '你中断了回复', Notification: '官方额度通知', PostToolBatch: '发送收尾提醒或目标说明',
+    'claim-released': '上次准备中断，已释放名额', 'progress-by-list': '官方列表显示会话已在工作',
     'claim-resume': '准备自动续跑', 'dispatch-resume': '开始自动续跑', 'result-resume': '自动续跑结束', 'claim-review': '准备审阅', 'dispatch-review': '开始审阅', 'result-review': '审阅结束', forked: '在副本中继续',
     'limit-signal': '官方额度信号', 'arm-reset-from-official-display': '填写重置时间', job: '外部作业', confirmed: '你确认结论成立', accepted: '你认定目标完成', retry: '重新送审', closed: '标记为已关闭', 'closed-by-list': '官方列表显示已关闭', disabled: '停止跟踪', monitor: '监控开关',
     options: '修改会话设置', rules: '修改目标规则', 'owner-start': '自动续跑占用会话', 'owner-exit': '自动续跑释放会话', 'owner-lost': '自动续跑进程不在了', 'process-gone': '进程不在了', unblock: '重试',

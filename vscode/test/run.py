@@ -43,8 +43,9 @@ def main():
         p = subprocess.run([str(app), str(project), *own, f"--extensionDevelopmentPath={base / 'unpacked/extension'}", f"--extensionTestsPath={HERE / 'integration.js'}",
                             "--disable-gpu", "--skip-welcome", "--skip-release-notes"], env=env, timeout=180, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         lines = p.stdout.splitlines()                 # VS Code itself is talkative
-        print("\n".join([x for x in lines if x.startswith("window test passed")] or lines[-60:]))
-        return p.returncode
+        passed = [x for x in lines if x.startswith("window test passed")]
+        print("\n".join(passed or lines[-60:]))
+        return p.returncode or int(not passed)
     finally: shutil.rmtree(base, ignore_errors=True)
 
 

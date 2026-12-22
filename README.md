@@ -31,9 +31,24 @@ Claude Code 会话遇到额度上限时，等额度重置后接着做；目标�
 | 目标完成，10 分钟没有新活动 | 把约定的文件复制一份，交给 Codex 只读审阅 |
 | 审阅认为需要修改 | 提醒你，点一下就能把意见带回原会话 |
 
-Claude Code 自带的自动继续只处理 24 小时内的重置，所以本周额度由这个工具接手。
+五小时和本周额度同时用尽时，按较晚的重置时间等待。重置后如果官方读数缺少对应窗口、仍显示额度用尽或查询失败，工具会继续等待。
 
 自动步骤只在 VS Code 开着、电脑没有休眠时运行。关掉管理页不影响。开了几个窗口也只有一个负责启动。不想一直开着 VS Code，可以在终端运行 `session-watch watch --live`。
+
+## 只监控现有会话的额度
+
+在运行该会话的电脑上，先安装命令行部分，在项目目录里预览并安装 Hook。然后用 `session-watch sessions` 查找会话 ID。确认项目和会话相符后，运行下列命令，将 ID 换成实际值。
+
+```bash
+session-watch track-limits ID --monitor
+session-watch status ID
+```
+
+这个模式默认只观察，登记时不发消息，不要求完成行，也不安排审阅。要自动续跑，需在会话设置中改成托管模式，核对权限和外部作业。首次登记时也可以追加 `--mode managed --permissions readonly --all-external-jobs-tracked`，仅在没有外部作业或已全部登记时使用。已登记的会话可在管理页调整设置。
+
+如果会话在安装 Hook 前已经停下，工具无法从空闲状态还原停止原因。只有当最后一轮明确显示了仍然有效的官方额度提示，之后没有新进展时，才在首次登记命令里加上 `--last-active`（带时区的 ISO 时间）和 `--limit-notice`（官方提示里的额度窗口与重置时间）。提示必须能解析出未来的重置时间。登记后如果用户或原客户端先继续了，工具会取消这次续跑。
+
+助手在回复中写「本次用量已到上限，我先停在这里」表示工作未完成。它会阻止送审。要据此自动续跑，还需在停止后 15 分钟内通过官方读数确认额度已经用尽，并在重置后再次确认已恢复。缺少佐证、等人确认或已明确移交时只提醒。普通结束、长时间空闲、仅有未完成的措辞都不会启动续跑。
 
 ## 目标怎样算完成
 
@@ -56,7 +71,7 @@ WATCH_COMPLETE {"goal":"toy","checks":["row_count"]}
 
 ## 额度从哪里来
 
-重置时间来自三处：Claude Code 停下时的提示、续跑过程中的官方事件，和官方的 `/usage`。`/usage` 通过 `claude -p` 读取，不调用模型，不消耗额度。
+重置时间来自三处：Claude Code 停下时的提示、续跑过程中的官方事件，和官方的 `/usage`。工具通过 `claude -p` 读取 `/usage`，只接受没有发生模型对话的读数。若检测到调用了模型或输出格式无法识别，会暂停自动查询 24 小时。
 
 读取只在需要时进行：会话刚停下、重置时间已过，或者工作中接近上限。两次之间至少隔 2 分钟，每天最多 60 次。读到的重置时间会记下来，作为后面定时的依据。读不到时，可以在会话详情里照着官方提示填写。
 
@@ -87,15 +102,16 @@ WATCH_COMPLETE {"goal":"toy","checks":["row_count"]}
 
 用自己的登录在自己电脑上运行未经修改的官方程序，是官方文档写明的用法，`claude -p` 也计入同一份订阅额度。但官方条款没有明确说无人值守的定时续跑算不算普通个人使用，所以这类步骤默认关闭，由你逐个目标开启，并且限制次数。
 
-公司或团队账号请先确认内部规定。给别人提供服务、放在服务器或 CI 里运行，应当改用 API 密钥。依据、官方链接和没有定论的地方，见 [docs/compliance.md](docs/compliance.md)。
+公司或团队账号请先确认内部规定。将 Claude Code 集成进产品或服务时，请另行核对商业条款和认证要求。依据、官方链接和没有定论的地方，见 [docs/compliance.md](docs/compliance.md)。
 
 ## 已知限制
 
+- 目前只监控本机运行的会话。通过 [Remote Control](https://code.claude.com/docs/en/remote-control) 在其他设备查看本机会话时，仍应在运行会话的电脑上部署。无法从这里接管另一台电脑或云端的会话。各设备的次数上限和并发控制相互独立。
 - 会话还开着时，外部程序没有可靠的办法替你在原窗口发消息，所以只能提醒，或者在副本里继续。
 - 有用户报告 VS Code 面板在某些版本里不触发 Hook（[#49851](https://github.com/anthropics/claude-code/issues/49851)、[#92652](https://github.com/anthropics/claude-code/issues/92652)）。会话在工作却收不到事件时，管理页会提醒你。
 - 官方计划让 `claude -p` 以后默认使用 bare 模式，这种模式不用订阅登录，也不运行 Hook。到那时自动续跑可能需要更新，管理页会显示登录错误。
 - 「发到指定的 Codex 会话」只能确认消息已经排队，不能确认 Codex 真的处理了。
-- 在 macOS 上开发和测试。Linux 应该可用，Windows 没有实测过。
+- 在 macOS 上开发和测试。Linux 和 [Windows 开发分支安装](docs/windows.md) 尚未在对应系统实测。
 
 ## 命令行
 
@@ -114,7 +130,7 @@ session-watch limits resume_per_day=6     查看或调整上限
 session-watch doctor                      检查登录、Hook 和审阅隔离
 ```
 
-`enroll` 可以重复 `--goal` 给同一个会话登记几个目标。不加 `--live` 的 `watch` 和 `tick` 只显示会做什么，不启动任何程序。只用命令行的话，运行 `python3 install.py` 安装。
+`enroll` 可以重复 `--goal` 给同一个会话登记几个目标。不加 `--live` 的 `watch` 和 `tick` 显示当前判断，可以查询官方会话列表，不执行续跑和审阅。只用命令行的话，运行 `python3 install.py` 安装。
 
 ## 从 0.4 升级
 
@@ -141,7 +157,7 @@ python3 -m unittest
 cd vscode && npm test
 ```
 
-测试用替身程序代替 `claude` 和 `codex`，不登录、不联网、不消耗额度。`python3 vscode/test/run.py` 会在独立的配置目录里打开 VS Code，测试安装包里的扩展。
+测试用替身程序代替 `claude` 和 `codex`，不登录、不联网、不消耗额度。`python3 vscode/test/run.py` 会在独立的配置目录里打开 VS Code，测试安装包里的扩展。可选的 `node vscode/test/page.js` 需要可用的 `playwright-core` 和 Chrome，用于验证管理页的输入、导航和刷新行为。
 
 | 文件 | 内容 |
 |---|---|
