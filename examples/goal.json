@@ -1,0 +1,12 @@
+{
+  "id": "toy",
+  "goal": "确认示例数据恰好有三行，说明核查证据和结论。不改任何数据。",
+  "criteria": {
+    "row_count": {
+      "description": "检查已有证据显示恰好三行",
+      "path": "proof.md",
+      "contains": "ROWS: 3"
+    }
+  },
+  "review_files": ["notes.md"]
+}

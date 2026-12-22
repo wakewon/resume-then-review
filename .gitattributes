@@ -1,0 +1,4 @@
+# Consistent text checkout on macOS, Windows and Linux.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
