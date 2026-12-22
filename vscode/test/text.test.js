@@ -23,7 +23,7 @@ test('refusals and reasons', () => {
 
 test('gates: every goal and session state', () => {
   const codes = found(/gate\("([a-z-]+)"/g), incident = {kind: 'five_hour', cause: 'limit', reset_at: 1e9};
-  const resume = ['grace', 'native', 'native-first', 'native-off', 'no-incident', 'no-reset', 'observe', 'goals-done', 'owner', 'open', 'resume-cap', 'spacing', 'unconfirmed', 'used-up', 'login', 'changed'];
+  const resume = ['grace', 'idle-check', 'native', 'native-first', 'native-off', 'no-incident', 'no-reset', 'observe', 'goals-done', 'owner', 'open', 'resume-cap', 'spacing', 'unconfirmed', 'used-up', 'login', 'changed'];
   assert.deepEqual(resume.filter(c => !codes.includes(c)), []);
   for (const code of codes) {
     assert.ok(['ok', 'run', 'wait', 'you', 'off'].includes(T.goalTone(goal(code), session())), code);

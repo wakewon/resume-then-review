@@ -11,6 +11,60 @@ import watch_run as run
 
 
 class ConcurrentDispatch(Clients):
+    def idle(self):
+        self.limited(when_open="idle")
+        self.store.update(A, "fixture", lambda d, t: d["incident"].update(kind="five_hour"))
+        self.reading()
+        self.live = {"sessionId": A, "status": "idle", "kind": "interactive", "cwd": str(self.root), "pid": 101, "startedAt": 20}
+        self.agents = {A: self.live}
+        self.store.reap(self.agents)
+        self.assertEqual(self.why("resume", agents=self.agents), "idle-check")
+        self.now += core.IDLE_SECONDS + 1
+        self.assertEqual(self.why("resume", agents=self.agents), "ready")
+
+    def test_idle_requires_one_unchanged_interactive_client(self):
+        self.idle()
+        for change in ({"kind": "background"}, {"duplicate": True}, {"pid": 102}, {"startedAt": 21},
+                       {"status": "unknown"}, {"cwd": "/"}, {"waitingFor": "permission prompt"}, {"status": "busy"}):
+            self.assertNotEqual(self.why("resume", agents={A: self.live | change}), "ready", change)
+        self.store.reap(None)
+        self.assertEqual(self.why("resume", agents=self.agents), "idle-check")
+
+    def test_idle_never_switches_clients_during_preflight(self):
+        self.idle()
+        for listing in (None, {}, {A: self.live | {"pid": 102}}, {A: self.live | {"waitingFor": "input needed"}}):
+            q, _ = self.store.claim(A, "resume", agents=self.agents, automatic=True)
+            self.assertIsNone(self.store.begin(q, listing))
+        self.assertFalse(self.d()["resumes"])
+        self.hook("UserPromptSubmit", prompt="I'll handle it")
+        self.assertEqual(self.why("resume", agents=self.agents), "native")
+
+    def test_idle_uses_original_once_and_stops_on_foreign_input(self):
+        self.idle()
+        q, _ = self.store.claim(A, "resume", agents=self.agents, automatic=True)
+        self.assertEqual((q.how, self.store.begin(q, self.agents)), ("idle", A))
+        self.assertIsNone(self.store.claim(A, "resume", agents=self.agents)[0])
+        check = run.stop_resume(self.store, q)
+        with mock.patch.object(run, "agents", return_value=self.agents):
+            self.assertFalse(check())
+            self.hook("UserPromptSubmit", prompt="manual")
+            self.assertTrue(check())
+        self.store.release(A, q.id, success=False)
+        self.assertEqual((self.d()["host"], self.d()["child"]), ("open", None))
+
+    def test_idle_launch_requires_installed_hooks_and_keeps_id(self):
+        self.idle()
+        self.claude(agents=[self.live], steps=[OK])
+        self.assertEqual(run.dispatch(self.store, A, "resume", automatic=True)["code"], "open")
+        import watch_setup
+        watch_setup.hooks_apply(self.root, self.store.home)
+        outcome = run.dispatch(self.store, A, "resume", automatic=True)
+        self.assertEqual(outcome["status"], "recovered")
+        args = self.calls()[-1]["argv"]
+        self.assertEqual(args[args.index("--resume") + 1], A)
+        self.assertNotIn("--fork-session", args)
+        self.assertIsNone(self.d()["child"])
+
     def race(self, items, before_start=None):
         """Let all reservations succeed before any launch, and finish all checks before any client exits."""
         claimed = Barrier(len(items), action=before_start, timeout=15)

@@ -178,7 +178,7 @@
     if (say) return what + reset + say;
     if (!auto) return what + reset + '，监控已关闭，不会自动继续';
     return what + reset + ({
-      ready: '，马上自动继续', grace: `，约 ${until} 核对额度和会话状态`, unconfirmed: '，正在确认额度是否恢复', 'native-first': `，先等 Claude Code 自己继续，${until} 仍没动静再接手`,
+      ready: '，马上自动继续', grace: `，约 ${until} 核对额度和会话状态`, unconfirmed: '，正在确认额度是否恢复', 'native-first': `，先等 Claude Code 自己继续，${until} 仍没动静再接手`, 'idle-check': `，等到 ${until} 再核对原窗口是否持续空闲`,
       busy: '，会话正在工作', running: '，等前面的自动续跑结束', spacing: `，${until} 后继续`, budget: `，今天的次数用完了，${until} 后继续`, cooldown: `，约 ${until} 继续`, 'used-up': `，约 ${until} 继续`, owner: '，会话还在终端里开着', clock: '，系统时间倒退了，等它恢复正常',
     }[g.code] ?? `（${g.text}）`);
   }
@@ -189,7 +189,8 @@
     const reason = r.reason ? problem(r.reason, r).replace(/。$/, '') : '';
     if (r.action === 'resume') {
       const base = {claimed: '准备自动续跑', dispatching: '正在自动续跑', recovered: '自动续跑完成', partial: '自动续跑中途停下', failed: '自动续跑没有成功', stopped: '自动续跑已停止', uncertain: '自动续跑结果不明'}[r.status] || r.status;
-      return base + (reason && r.status !== 'stopped' ? '：' + reason : '') + (r.denied?.length ? `（没有权限而跳过：${r.denied.join('、')}）` : '');
+      const notice = r.how === 'idle' ? (r.status === 'dispatching' ? '，请勿在原窗口发消息' : r.status === 'recovered' ? '，重新打开原会话查看进展' : '') : '';
+      return base + notice + (reason && r.status !== 'stopped' ? '：' + reason : '') + (r.denied?.length ? `（没有权限而跳过：${r.denied.join('、')}）` : '');
     }
     const base = {claimed: '准备审阅', dispatching: '正在审阅', reviewed: '审阅结论：' + VERDICT[r.verdict], failed: '审阅失败', hold: '没有送审', stopped: '审阅已停止', uncertain: '审阅结果不明', handoff_ready: '审阅包已备好', queued_unverified: '已排入 Codex 会话，请到 Codex 确认'}[r.status] || r.status;
     return base + (reason && r.status !== 'stopped' ? '：' + reason : '');

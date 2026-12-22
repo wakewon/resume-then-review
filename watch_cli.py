@@ -159,6 +159,7 @@ def parser():
     x.add_argument("--limit-notice", help="only the latest, still unresolved official limit notice for this session")
     x.add_argument("--monitor", action="store_true", help="enable monitoring")
     x.add_argument("--mode", choices=core.MODES, default="observe", help="managed may start the official client and spend subscription quota")
+    x.add_argument("--when-open", choices=core.WHEN_OPEN, default="notify", help="idle appends to the original session. Do not use its panel concurrently: messages may be lost")
     x.add_argument("--permissions", choices=core.PERMISSIONS, default="readonly")
     x.add_argument("--all-external-jobs-tracked", action="store_true")
     x = command("enroll", "track goals for a session", True)
@@ -166,7 +167,7 @@ def parser():
     x.add_argument("--goal", type=P, action="append", required=True, help="goal file; repeat for several goals")
     x.add_argument("--mode", choices=core.MODES, default="observe")
     x.add_argument("--permissions", choices=core.PERMISSIONS, default="readonly", help="what automatic continuations may do")
-    x.add_argument("--when-open", choices=core.WHEN_OPEN, default="notify", help="after a reset, if the session is still open elsewhere: notify, or continue in a copy")
+    x.add_argument("--when-open", choices=core.WHEN_OPEN, default="notify", help="idle appends to the original session. Do not use its panel concurrently: messages may be lost")
     x.add_argument("--claude-model", help="model for managed runs, e.g. haiku")
     x.add_argument("--max-turns", type=int, default=30)
     x.add_argument("--review", choices=core.REVIEWS, default="cli")
@@ -252,7 +253,7 @@ def main(argv=None):
         if a.limit_notice and not a.last_active: raise Problem("bad-time", "include the time of the official notice")
         existing = {"open": bool(row), "at": core.timestamp(a.last_active) if a.last_active else st.clock(), "notice": a.limit_notice}
         emit(st.enroll(a.session, a.workspace, [core.LIMIT_GOAL], {"review": "none", "monitor": a.monitor},
-                       dict(mode=a.mode, permissions=a.permissions, external=a.all_external_jobs_tracked,
+                       dict(mode=a.mode, permissions=a.permissions, external=a.all_external_jobs_tracked, when_open=a.when_open,
                             title=a.title or (row or {}).get("name"), announce=False, wrapup=False),
                        active=bool(row and (row["status"] != "idle" or row["waitingFor"])), existing=existing))
     elif a.cmd == "enroll":

@@ -82,6 +82,14 @@ test('batch enrollment cannot add arbitrary roots, perform a settings write or b
   assert.deepEqual(requests, []);
 });
 
+test('an idle in-place resume needs explicit consent for both setup and edits', async t => {
+  const {root, send, requests} = await page(t);
+  for (const op of ['enroll', 'configure']) {
+    assert.equal((await send(op, {root, options: {when_open: 'idle'}})).code, 'cancelled');
+  }
+  assert.deepEqual(requests, []);
+});
+
 test('a hook preview must match the settings destination, mode and contents', async t => {
   const {root, known, requests, settings, send} = await page(t);
   const {expect} = (await send('hooks-plan', {root})).value;

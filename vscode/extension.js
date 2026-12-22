@@ -293,6 +293,9 @@ async function activate(context) {
     if (!pass.has(name)) throw new Error('不支持的操作。');
     if (state !== 'ready') return ask(name, args);
     if (rooted.has(name)) checkRoot(args.root, name === 'project-drop');
+    if (['enroll', 'configure'].includes(name) && args.options?.when_open === 'idle') {
+      await ask2('允许空闲时续写原会话？', '额度恢复后会另起官方 CLI，向同一会话写入。续跑期间请勿在原窗口发消息，同时写入可能丢失消息。检测到冲突时会尝试停止后台续跑，但无法保证没有重叠。结束后请重新打开原会话。', '允许续写');
+    }
     if (name === 'rules' && Object.hasOwn(args.changes || {}, 'monitor')) throw new Error('请通过监控开关开启或暂停自动步骤。');
     if (name === 'hooks-plan' || name === 'hooks-apply') {
       const {root, remove = false} = args;

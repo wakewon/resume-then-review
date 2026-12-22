@@ -62,7 +62,7 @@ def signed_in(name):
     except (ValueError, AttributeError): return False
 
 
-def agents():
+def agents(ignore_pid=None):
     """Live sessions by id from `claude agents`, the documented way to read session state from outside; None if unavailable."""
     try:
         p = capture([locate("claude"), "agents", "--json", "--all"], cwd=P.home())
@@ -72,13 +72,16 @@ def agents():
     live = {}
     for r in rows:
         if not isinstance(r, dict) or not isinstance(r.get("sessionId"), str): continue
+        if ignore_pid is not None and r.get("pid") == ignore_pid: continue
         state = {"working": "busy", "blocked": "waiting"}.get(r.get("state"))       # background sessions between two steps
         if r.get("pid") or r.get("status") or state:
             status = state or ("waiting" if r.get("waitingFor") else r.get("status")) or "unknown"
             rank = {"busy": 3, "waiting": 2, "idle": 0}
             old = live.get(r["sessionId"])
-            if old and rank.get(old["status"], 1) >= rank.get(status, 1): continue
-            live[r["sessionId"]] = {k: r.get(k) for k in ("cwd", "kind", "name", "startedAt", "waitingFor")} | {"status": status}
+            if old and rank.get(old["status"], 1) >= rank.get(status, 1):
+                old["duplicate"] = True
+                continue
+            live[r["sessionId"]] = {k: r.get(k) for k in ("cwd", "kind", "name", "startedAt", "waitingFor", "pid")} | {"status": status, "duplicate": bool(old)}
     return live
 
 
@@ -313,6 +316,22 @@ def need_claude():
     if client_version("claude") < MIN_CLAUDE: raise Problem("old-claude", "Claude Code 2.1.335 or later is needed")
 
 
+def stop_resume(store, q):
+    """During an opted-in idle resume, leave the user's client alone and stop our own on conflict."""
+    next_list = 0
+    def check():
+        nonlocal next_list
+        if store.stopping(q.id): return True
+        if q.how != "idle": return False
+        _, d = store.get(q.session)
+        if d["conflict"] or d["lease"] != q.id or not d["enabled"]: return True
+        if time.monotonic() < next_list: return False
+        next_list = time.monotonic() + 5
+        live = agents(ignore_pid=d["pids"][-1])
+        return store.idle_client(d, (live or {}).get(q.session)) != q.context["agent"]["idle"]["client"]
+    return check
+
+
 def resume(store, s, live=True, *, automatic=False):
     """Continue one session after its limit reset, if every gate agrees now."""
     s, listing = sid(s), agents()
@@ -324,6 +343,10 @@ def resume(store, s, live=True, *, automatic=False):
         refresh_usage(store, [store.get(s)[1]])
         why = store.check(s, "resume", agents=listing)
     if why or not live: return why or gate("ready")
+    if s in (listing or {}) and store.get(s)[1]["when_open"] == "idle":
+        import watch_setup
+        if watch_setup.hooks_state(store.get(s)[1]["root"], store.home)["state"] != "ok":
+            return gate("open")
     need_claude()
     if not signed_in("claude"): return gate("login", client="claude")
     cli = locate("claude")
@@ -340,7 +363,9 @@ def resume(store, s, live=True, *, automatic=False):
     try:
         core.private(folder)
         success, facts = run_claude(store, worker, q.id, [cli, *claude_args(d, True), "--resume", s, *copy], d["root"],
-                                    resume_prompt(d, q.context["incident"]), RUN_SECONDS, lambda: store.stopping(q.id), folder / "stderr.txt")
+                                    resume_prompt(d, q.context["incident"]), RUN_SECONDS, stop_resume(store, q), folder / "stderr.txt")
+        if q.how == "idle" and store.get(worker)[1]["conflict"]:
+            success, facts = False, facts | {"reason": "stopped"}
     except OSError:
         store.undo(q, worker)
         status, facts = "failed", {"reason": "client-start"}
@@ -593,7 +618,7 @@ def attention(d, view, t, readable=True):
         elif not reset and why == "no-reset" and t - inc["seen"] > 900: add("reset-unknown")
         elif reset and t >= reset + GRACE and not inc["confirmed"] and not readable: add("usage-unknown")
         elif reset and t >= reset + (core.NATIVE_FIRST if view["presence"] in ("idle", "busy") else GRACE) and inc["confirmed"] and why not in (
-                "ready", "native", "native-first", "grace", "cooldown", "running", "spacing", "used-up", "unconfirmed"):
+                "ready", "native", "native-first", "idle-check", "grace", "cooldown", "running", "spacing", "used-up", "unconfirmed"):
             add("continue", why=why, since=reset, key=inc["id"])
     for b in d["blocked"].values(): add("blocked", goal=b["goal"], step=b["action"], why=b["code"], client=b.get("client"), at=b["at"])
     if view["needs"]: add("waiting", needs=view["needs"])

@@ -170,7 +170,8 @@ const withOwn = (known, value, unit) => value in known ? known : {...known, [val
 const REVIEW_HELP = {cli: '完成后自动启动 Codex，只读取审阅包，给出「通过／需要修改／需要你决定」。', gui: '备好审阅包，提醒你在 Codex 应用里打开。结论由你确认。', 'gui-queue': '把审阅任务排进你指定的 Codex 会话。请先把那个会话设为只读。', dot: '只备好审阅包，由你交给别的审阅者。'};
 const MODE_HELP = {observe: '额度恢复后提醒你，由你自己继续。', managed: '额度恢复后，在后台继续已关闭的会话。'};
 const PERMISSION_HELP = {readonly: '后台续跑只能读文件。', edit: '后台续跑可以改项目里的文件。其他需要批准的操作会跳过并记下来。', project: '按项目和你自己的 Claude Code 权限设置。没有允许的操作会跳过。'};
-const OPEN_HELP = {notify: '先等 Claude Code 自己继续，不行就提醒你。', fork: '先等 Claude Code 自己继续，10 分钟仍没动静就在副本里继续，原会话保持不动。'};
+const OPEN_HELP = {notify: '先等 Claude Code 自己继续，不行就提醒你。', fork: '先等 Claude Code 自己继续，10 分钟仍没动静就在副本里继续，原会话保持不动。',
+  idle: '重置 10 分钟后，确认单个原客户端持续空闲才用 CLI 续写。期间不要在原窗口发消息，同时写入可能丢失消息。续跑结束后请重新打开会话。'};
 
 // ------------------------------------------------ page frame
 
@@ -372,7 +373,7 @@ function optionFields(o, set, {title} = {}) {
     h('div.fields', null,
       title && field('名称', h('input', {value: o.title || '', maxlength: 80, placeholder: '会话 ' + o.session.slice(0, 8), onchange: e => set('title', e.target.value.trim() || null)})),
       field('额度恢复后', choose(o.mode, T.MODE, v => set('mode', v)), MODE_HELP[o.mode]),
-      o.mode === 'managed' && field('会话还开着时', choose(o.when_open, {notify: '提醒我', fork: '在副本里继续'}, v => set('when_open', v)), OPEN_HELP[o.when_open]),
+      o.mode === 'managed' && field('会话还开着时', choose(o.when_open, {notify: '提醒我', idle: '空闲时续写原会话', fork: '在副本里继续'}, v => set('when_open', v)), OPEN_HELP[o.when_open]),
       o.mode === 'managed' && field('后台续跑的权限', choose(o.permissions, T.PERMISSION, v => set('permissions', v)), PERMISSION_HELP[o.permissions])),
     check('没有外部作业，或都会登记', o.external, v => set('external', v), '外部作业指 Claude 之外还在跑的训练、部署、流水线等。不确认这一项，自动步骤不会启动。'),
     title ? extra : more('addmore', '更多选项', () => [reviewChecks(S.add), ...extra]),

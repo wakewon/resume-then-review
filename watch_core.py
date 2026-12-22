@@ -16,7 +16,7 @@ EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "StopFailure", "SessionEnd
 TOOL_EVENTS = ("PreToolUse", "PostToolUse")          # hooks written by 0.4 still send these
 QUOTA = ("quota_auto_resume_fired", "quota_auto_resume_stale", "quota_auto_resume_disabled")
 MODES = ("observe", "managed")
-WHEN_OPEN = ("notify", "fork")
+WHEN_OPEN = ("notify", "fork", "idle")
 PERMISSIONS = ("readonly", "edit", "project")
 REVIEWS = ("cli", "gui", "gui-queue", "dot")
 LIMIT_GOAL = {"id": "limits", "title": "仅监控额度", "goal": "只跟踪会话的额度中断与恢复，不要求完成行，不送审。",
@@ -30,6 +30,7 @@ MAX_IN, MAX_FILE, MAX_BUNDLE, MAX_FINAL = 16_000_000, 1_000_000, 5_000_000, 100_
 MAX_HOURS = 14 * 24                  # long enough to outlast a weekly reset
 GRACE = 180                          # wait this long after an official reset time
 NATIVE_FIRST = 600                   # let Claude Code's own auto-continue go first in an open session
+IDLE_SECONDS = 60                    # observe the same, sole interactive client idle across polls
 CLOCK_SLACK = 5
 RUNNER_TTL = 100                     # a window that stopped looking loses the right to start steps after this
 TRY_AGAIN = 900                      # pause after a step that could not start at all
@@ -432,6 +433,7 @@ GATES = {
     "no-incident": "no unresolved quota stop", "native": "native/manual start or progress already seen",
     "native-off": "native waiting disabled; confirm a new reset time", "no-reset": "no trusted reset time or native reset signal",
     "grace": "reset/grace period not reached", "native-first": "giving Claude Code's own auto-continue time to act",
+    "idle-check": "waiting to confirm the original client stays idle",
     "open": "session is still open; continue it there or close it", "resume-cap": "automatic continuations for this session used up",
     "budget": "daily automatic limit reached", "spacing": "waiting between automatic runs", "running": "another automatic run is active",
     "unconfirmed": "waiting for a usage reading after the reset", "changed": "state changed while preparing; checked again soon",
@@ -1254,6 +1256,15 @@ class Store:
         if d["host"] in ("closed", "ended"): return "closed"
         return "unknown"
 
+    @staticmethod
+    def idle_client(d, live):
+        """An opted-in in-place resume must see exactly one identifiable, idle, local client."""
+        if (not live or live.get("duplicate") or live.get("kind") != "interactive" or live.get("status") != "idle"
+                or live.get("waitingFor") or live.get("cwd") != d["root"] or type(live.get("pid")) is not int
+                or live["pid"] <= 0 or type(live.get("startedAt")) not in (int, float) or live["startedAt"] <= 0):
+            return None
+        return [live["pid"], live["startedAt"]]
+
     def review_gate(self, d, g, s, t, agents=None):
         if not d["enabled"] or not g["enabled"]: return gate("disabled")
         if g["finished"]: return gate("finished")
@@ -1302,7 +1313,15 @@ class Store:
         where = self.presence(d, s, agents)
         if where == "busy": return gate("busy")
         if where != "closed":
-            if d["when_open"] != "fork" or where == "unknown": return gate("open")
+            if d["when_open"] == "notify" or where == "unknown": return gate("open")
+            if d["when_open"] == "idle":
+                idle = (d["agent"] or {}).get("idle")
+                client = self.idle_client(d, (agents or {}).get(s))
+                if (not client or not d["heard"] or d["heard"] < i["seen"]
+                        or i["cause"] != "limit" or i["kind"] not in WINDOWS): return gate("open")
+                if not idle or idle["client"] != client: return gate("idle-check", t + IDLE_SECONDS)
+                until = max(d["last"], idle["since"]) + IDLE_SECONDS
+                if t < until: return gate("idle-check", until)
             if t < reset + NATIVE_FIRST: return gate("native-first", reset + NATIVE_FIRST)
         return None
 
@@ -1366,7 +1385,7 @@ class Store:
             t = self.clock()
             if automatic and not self._monitored(d, action, goal, t): return None, gate("disabled")
             how = None
-            if action == "resume": how = "resume" if self.presence(d, s, agents) == "closed" else "fork"
+            if action == "resume": how = "resume" if self.presence(d, s, agents) == "closed" else d["when_open"]
             bucket = d["goals"][goal]["candidate"]["id"] if action == "review" else d["incident"]["id"]
             q = Claim(new_id(), s, goal, action, how, v, bucket, d)
             c.execute("insert into actions(id,sid,goal,action,bucket,status,ts,body) values(?,?,?,?,?,?,?,?)",
@@ -1400,7 +1419,8 @@ class Store:
                 if q.how == "fork": worker = body["child"] = self._fork(c, q, d, t)
                 else:
                     for g in d["goals"].values(): suspend(g)
-                    d.update(lease=q.id, pids=[os.getpid()], host="open", phase="active", pending_result=True, incident=None, signals={})
+                    d.update(lease=q.id, pids=[os.getpid()], host="open", phase="active", pending_result=True, incident=None, signals={},
+                             idle_owner=q.how == "idle")
                 self._save(c, q.session, v, d)
             if c.execute("update actions set status='dispatching',ts=?,body=? where id=? and status='claimed'", (t, j(body), q.id)).rowcount != 1:
                 raise Problem("claimed", "already claimed; not retried")
@@ -1426,7 +1446,7 @@ class Store:
             v, d = self._get(c, q.session)
             if worker == q.session:
                 if d["lease"] != q.id: return
-                d.update(lease=None, pids=[], host="closed", pending_result=False)
+                d.update(lease=None, pids=[], host="open" if d.pop("idle_owner", False) else "closed", pending_result=False)
             else:
                 _, n = self._get(c, worker)
                 for label, g in d["goals"].items():
@@ -1534,7 +1554,9 @@ class Store:
                 for g in fresh: g["completed"] = True
                 if not d["incident"]: d["phase"] = "closed"
             if d["conflict"] and d["incident"]: d["incident"]["manual_attempt"] = True
-            d.update(lease=None, pids=[], host="open" if d["conflict"] else "closed", conflict=False, pending_result=False, waiting=None)
+            idle_owner = d.pop("idle_owner", False)
+            if idle_owner and not d["incident"] and d["phase"] == "closed": d["phase"] = "idle"
+            d.update(lease=None, pids=[], host="open" if idle_owner or d["conflict"] else "closed", conflict=False, pending_result=False, waiting=None)
             return {"process": "exited", "success": success}
         return self.update(s, "owner-exit", change)
 
@@ -1556,12 +1578,12 @@ class Store:
                 d, s = json.loads(row["body"]), row["sid"]
                 changed = False
                 live = agents.get(s) if agents is not None else None
-                if d["lease"] and d["pids"] and not live and not any(alive(p) for p in d["pids"]):
+                if d["lease"] and d["pids"] and (not live or d.get("idle_owner")) and not any(alive(p) for p in d["pids"]):
                     lost = d["pending_result"]           # an unattended run counts only with its result; a terminal session was validated live
                     for g in d["goals"].values():
                         if not g["candidate"] or g["candidate"]["suspended"]: continue
                         g.update({"candidate": None, "note": {"code": "run-failed", "at": t}} if lost else {"completed": True})
-                    d.update(lease=None, pids=[], host="closed", phase="error" if lost else "quota" if d["incident"] else "closed",
+                    d.update(lease=None, pids=[], host="open" if d.pop("idle_owner", False) else "closed", phase="error" if lost else "quota" if d["incident"] else "closed",
                              conflict=False, pending_result=False, waiting=None)
                     self._event(c, s, "owner-lost", t, {})
                     changed = True
@@ -1585,6 +1607,14 @@ class Store:
                         d["agent"]["missing"] = None
                         d.update(host="ended", phase="quota" if d["phase"] == "quota" else "closed")
                         self._event(c, s, "closed-by-list", t, {})
+                        changed = True
+                if d["agent"]:
+                    prior = d["agent"].get("idle")
+                    client = self.idle_client(d, live) if d["incident"] and d["when_open"] == "idle" and not d["lease"] else None
+                    if client and (not prior or prior["client"] != client):
+                        d["agent"]["idle"], changed = {"client": client, "since": t}, True
+                    elif prior and not client:
+                        del d["agent"]["idle"]
                         changed = True
                 if changed: self._save(c, s, row["version"], d)
 
