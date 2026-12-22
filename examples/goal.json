@@ -1,5 +1,6 @@
 {
   "id": "toy",
+  "title": "核对示例数据",
   "goal": "确认示例数据恰好有三行，说明核查证据和结论。不改任何数据。",
   "criteria": {
     "row_count": {
@@ -8,5 +9,7 @@
       "exact_line": "ROWS: 3"
     }
   },
-  "review_files": ["notes.md"]
+  "review_files": [
+    "notes.md"
+  ]
 }

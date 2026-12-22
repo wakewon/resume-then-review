@@ -1,36 +1,73 @@
 {
   "name": "session-watch",
-  "displayName": "Session Watch",
-  "description": "管理本机 Claude Code 会话、完成判断网关与 Codex 终审。",
-  "version": "0.4.0",
+  "displayName": "Resume Then Review: Setup",
+  "description": "额度恢复后继续 Claude Code 会话，完成后交给 Codex 只读审阅。管理多个项目、会话和目标。非官方工具。",
+  "version": "0.5.0",
   "publisher": "session-watch-local",
   "private": true,
   "engines": { "vscode": "^1.95.0" },
   "categories": ["Other"],
   "extensionKind": ["ui"],
   "capabilities": {
-    "untrustedWorkspaces": { "supported": false },
+    "untrustedWorkspaces": { "supported": false, "description": "会启动本机程序，只在受信任的项目里运行。" },
     "virtualWorkspaces": { "supported": false }
   },
   "main": "./extension.js",
+  "activationEvents": ["onStartupFinished"],
   "contributes": {
     "commands": [
-      { "command": "sessionWatch.open", "category": "Session Watch", "title": "打开管理台", "icon": "$(open-preview)" },
-      { "command": "sessionWatch.setup", "category": "Session Watch", "title": "接入项目", "icon": "$(add)" },
-      { "command": "sessionWatch.gateway", "category": "Session Watch", "title": "配置判断网关", "icon": "$(settings-gear)" },
-      { "command": "sessionWatch.refresh", "category": "Session Watch", "title": "刷新会话", "icon": "$(refresh)" }
+      { "command": "sessionWatch.open", "category": "Resume Then Review", "title": "打开管理页", "icon": "$(open-preview)" },
+      { "command": "sessionWatch.setup", "category": "Resume Then Review", "title": "添加监控", "icon": "$(add)" },
+      { "command": "sessionWatch.gateway", "category": "Resume Then Review", "title": "设置与诊断", "icon": "$(settings-gear)" },
+      { "command": "sessionWatch.refresh", "category": "Resume Then Review", "title": "刷新", "icon": "$(refresh)" },
+      { "command": "sessionWatch.pauseAll", "category": "Resume Then Review", "title": "全部暂停", "icon": "$(debug-pause)" },
+      { "command": "sessionWatch.install", "category": "Resume Then Review", "title": "安装或更新命令行部分" },
+      { "command": "sessionWatch.monitorOn", "category": "Resume Then Review", "title": "开启监控", "icon": "$(play)" },
+      { "command": "sessionWatch.monitorOff", "category": "Resume Then Review", "title": "暂停监控", "icon": "$(debug-pause)" },
+      { "command": "sessionWatch.openClaude", "category": "Resume Then Review", "title": "在 Claude Code 中打开", "icon": "$(comment-discussion)" }
     ],
+    "configuration": {
+      "title": "Resume Then Review",
+      "properties": {
+        "sessionWatch.prefix": {
+          "type": "string",
+          "default": "~/.local",
+          "scope": "machine",
+          "markdownDescription": "命令行部分的安装位置。程序放在其中的 `share/session-watch`，启动脚本放在 `bin/session-watch`。"
+        }
+      }
+    },
     "viewsContainers": { "activitybar": [
-      { "id": "session-watch", "title": "Session Watch", "icon": "media/watch.svg" }
+      { "id": "session-watch", "title": "Resume Then Review", "icon": "media/watch.svg" }
     ] },
     "views": { "session-watch": [
-      { "id": "sessionWatch.sessions", "name": "本机会话" }
+      { "id": "sessionWatch.sessions", "name": "项目与会话" }
     ] },
-    "menus": { "view/title": [
-      { "command": "sessionWatch.setup", "when": "view == sessionWatch.sessions", "group": "navigation@1" },
-      { "command": "sessionWatch.gateway", "when": "view == sessionWatch.sessions", "group": "navigation@2" },
-      { "command": "sessionWatch.refresh", "when": "view == sessionWatch.sessions", "group": "navigation@3" }
-    ] }
+    "viewsWelcome": [
+      { "view": "sessionWatch.sessions", "when": "sessionWatch.state == ready", "contents": "还没有跟踪任何会话。\n[添加监控](command:sessionWatch.setup)\n额度恢复后自动继续会话，完成后交给 Codex 只读审阅。" },
+      { "view": "sessionWatch.sessions", "when": "sessionWatch.state == missing", "contents": "先安装命令行部分，它负责记录会话状态和启动官方程序。\n[安装](command:sessionWatch.install)\n需要 Python 3.10 或更新。[了解会写入哪些文件](command:sessionWatch.open)" },
+      { "view": "sessionWatch.sessions", "when": "sessionWatch.state == old", "contents": "命令行部分的版本较旧。\n[更新](command:sessionWatch.install)\n旧文件会先备份，已有记录会保留。[了解详情](command:sessionWatch.open)" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "sessionWatch.open", "when": "view == sessionWatch.sessions", "group": "navigation@1" },
+        { "command": "sessionWatch.setup", "when": "view == sessionWatch.sessions && sessionWatch.state == ready", "group": "navigation@2" },
+        { "command": "sessionWatch.refresh", "when": "view == sessionWatch.sessions", "group": "navigation@3" },
+        { "command": "sessionWatch.pauseAll", "when": "view == sessionWatch.sessions && sessionWatch.state == ready", "group": "1@1" },
+        { "command": "sessionWatch.gateway", "when": "view == sessionWatch.sessions", "group": "1@2" }
+      ],
+      "view/item/context": [
+        { "command": "sessionWatch.setup", "when": "view == sessionWatch.sessions && viewItem == project", "group": "inline" },
+        { "command": "sessionWatch.openClaude", "when": "view == sessionWatch.sessions && viewItem == session", "group": "inline" },
+        { "command": "sessionWatch.monitorOn", "when": "view == sessionWatch.sessions && viewItem == goal-off", "group": "inline" },
+        { "command": "sessionWatch.monitorOff", "when": "view == sessionWatch.sessions && viewItem == goal-on", "group": "inline" }
+      ],
+      "commandPalette": [
+        { "command": "sessionWatch.monitorOn", "when": "false" },
+        { "command": "sessionWatch.monitorOff", "when": "false" },
+        { "command": "sessionWatch.openClaude", "when": "false" }
+      ]
+    }
   },
   "scripts": { "test": "node --test test/*.test.js" }
 }

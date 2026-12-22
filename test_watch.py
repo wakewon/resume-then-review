@@ -1,432 +1,853 @@
-"""Executable tests: clocks and clients are fakes unless explicitly noted."""
-import concurrent.futures as cf
-import json, os, pathlib, subprocess, sys, tempfile, time, unittest, uuid
-import watch as w
-from unittest.mock import patch
+"""Rules, storage and state machine. No client is started here; see test_run.py for processes."""
+import contextlib, datetime as dt, json, os, pathlib, sqlite3, subprocess, sys, tempfile, threading, unittest, uuid
+import watch_core as w
 
-class Fake:
-    def __init__(self,s):
-        self.s=s; self.calls=[]; self.agents=[]; self.claude="ok"; self.codex="ok"; self.race=None
-        self.thread=str(uuid.uuid4())
-    def __call__(self,argv,**kw):
-        self.calls.append((argv,kw))
-        if "agents" in argv:
-            if self.race: self.race()
-            return subprocess.CompletedProcess(argv,0,json.dumps(self.agents),"")
-        if argv[0]=="claude":
-            if self.claude=="timeout": raise subprocess.TimeoutExpired("claude",1)
-            ret={"type":"result","subtype":"success","session_id":self.s if self.claude!="wrong-id" else str(uuid.uuid4()),
-                 "is_error":self.claude=="rate-limit","result":"  " if self.claude=="empty" else "work was resumed"}
-            return subprocess.CompletedProcess(argv,0,json.dumps(ret),"")
-        if "queue" in argv: return subprocess.CompletedProcess(argv,0,"queued","warning: no daemon")
-        if self.codex=="timeout": raise subprocess.TimeoutExpired("codex",1)
-        if self.codex!="no-verdict": pathlib.Path(argv[argv.index("--output-last-message")+1]).write_text("complete\n")
-        seq=["thread.started","turn.completed"] if self.codex!="no-turn" else ["thread.started"]
-        stdout="\n".join(json.dumps({"type":e,"thread_id":self.thread}) for e in seq)
-        return subprocess.CompletedProcess(argv,0,stdout,"")
+P = pathlib.Path
+HERE = P(__file__).resolve().parent
+A, B, C = (str(uuid.UUID(int=n, version=4)) for n in (1, 2, 3))
+T0 = dt.datetime(2026, 12, 22, 12, 0).timestamp()        # a Tuesday
 
-class Tests(unittest.TestCase):
+
+def goal(name="toy", path="proof.txt", line="rows=1", **extra):
+    return {"id": name, "goal": f"Finish {name}", "criteria": {"rows": {"description": "one row", "path": path, "exact_line": line}}, "review_files": []} | extra
+
+
+class Base(unittest.TestCase):
     def setUp(self):
-        self.tmp=tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.tmp=pathlib.Path(self.tmp.name)
-        self.root=self.tmp/"workspace"; self.root.mkdir()
-        self.home=self.tmp/"runtime"
-        self.t=2_000_000_000.0
-        self.st=w.Store(self.home,lambda:self.t)
-        self.s=str(uuid.uuid4())
-        self.fake=Fake(self.s)
-        self.goal=self.root/"goal.json"
-        self.goal.write_text(w.j({"id":"toy","goal":"Verify all sample rows",
-            "criteria":{"verified":{"description":"Evidence proves row count","path":"proof.md","contains":"ROWS: 3"}},
-            "review_files":["notes.md"]}),encoding="utf-8")
-        (self.root/"proof.md").write_text("ROWS: 3\n",encoding="utf-8")
-        (self.root/"notes.md").write_text("three sample rows\n",encoding="utf-8")
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tmp = P(folder.name).resolve()
+        self.root = self.tmp / "project"
+        self.root.mkdir()
+        (self.root / "proof.txt").write_text("rows=1\n")
+        self.now = T0
+        self.store = w.Store(self.tmp / "state", lambda: self.now)
 
-    def enroll(self,mode="observe",review="cli",external=True,close=False,hours=48):
-        self.st.enroll(self.s,self.root,self.goal,mode,review,600,hours,external,close)
-        return self.st.owned(self.s) if mode=="managed" else None
-    def event(self,e,owner=None,**kw):
-        x={"session_id":self.s,"cwd":str(self.root),"hook_event_name":e}|kw
-        return self.st.hook(x,owner)
-    def final(self,owner=None,**kw):
-        fields={"last_assistant_message":'All requirements done.\nWATCH_COMPLETE {"goal":"toy","checks":["verified"]}',
-                "background_tasks":[],"session_crons":[],"stop_hook_active":False}|kw
-        return self.event("Stop",owner,**fields)
-    def advance(self,x): self.t+=x
-    def tick(self,live=True,**kw): return w.tick(self.st,self.s,live=live,run=self.fake,locate=lambda n:n,**kw)
-    def row(self): return self.st.status(self.s)[0]
-    def quota(self,mode="managed",known=True,close=True):
-        token=self.enroll(mode)
-        self.event("SessionStart",token)
-        self.event("StopFailure",token,error="rate_limit",last_assistant_message="Partial wrap-up")
-        if known: self.st.arm(self.s,"5h",self.t+1200)
-        if token and close: self.st.release(self.s,token)
-        return token
-    def stdout_rate(self,token,kind="five_hour",seconds=1200,status="rejected",session=None):
-        return self.st.rate_event({"type":"rate_limit_event","session_id":session or self.s,
-                   "rate_limit_info":{"status":status,"rateLimitType":kind,"resetsAt":self.t+seconds}},self.s,token)
-    def calls(self,name): return [argv for argv,_ in self.fake.calls if argv[0]==name and "agents" not in argv]
+    def enroll(self, s=A, goals=None, external=True, rules=None, **options):
+        return self.store.enroll(s, self.root, goals or [goal()], {"monitor": True} | (rules or {}), {"external": external} | options)
 
-    def test_live_review_only_after_600s(self):
-        self.enroll(); self.final(); self.advance(599)
-        self.assertEqual(self.tick()["review"],"quiet period incomplete")
-        self.advance(1)
-        self.assertEqual(self.tick(live=False)["review"],"ready (dry-run)")
-        self.assertEqual(self.fake.calls,[])
-        self.assertEqual(self.tick()["review"],"reviewed")
-        self.assertEqual(self.tick()["review"],"already claimed; not retried")
-        body=self.row()["actions"][0]["body"]
-        self.assertEqual(body["thread_id"],self.fake.thread)
-        self.assertTrue(pathlib.Path(body["verdict"]).is_file())
-        self.assertTrue(pathlib.Path(body["packet"],"READY").is_file())
-        self.assertNotEqual(self.fake.calls[-1][1]["cwd"],str(self.root))
-        self.assertIn("read-only",self.calls("codex")[0])
+    def hook(self, event, s=A, owner=None, **fields):
+        return self.store.hook({"hook_event_name": event, "session_id": s, "cwd": str(self.root)} | fields, owner)
 
-    def test_managed_candidate_waits_for_valid_result_and_exit(self):
-        self.st.enroll(self.s,self.root,self.goal,"managed","cli",600,48,True,False,claude_model="haiku")
-        def stream(st,s,token,deadline,args,root):
-            self.assertEqual(args[args.index("--model")+1],"haiku")
-            self.final(token)
-            self.advance(601)
-            self.assertIn("waiting for successful",self.tick()["review"])
-            return 1
-        with patch.object(w,"bin_path",return_value="claude"),patch.object(w,"real_run",self.fake),patch.object(w,"run_stream",side_effect=stream):
-            self.assertEqual(w.run_owned(self.st,self.s,True,"fixture",headless=True),1)
-        self.assertIn("no validated",self.tick()["review"])
-        self.assertFalse(self.st.get(self.s)[1]["completed_once"])
-        token=self.st.owned(self.s,headless=True)
-        self.final(token)
-        self.st.release(self.s,token,success=True)
-        self.advance(600)
-        self.assertEqual(self.tick()["review"],"reviewed")
+    def stop(self, *goals, s=A, owner=None, text=None, **fields):
+        text = "Done.\n" + "\n".join(w.marker(g) for g in goals) if text is None else text
+        return self.hook("Stop", s, owner, **{"last_assistant_message": text, "stop_hook_active": False, "background_tasks": [], "session_crons": []} | fields)
 
-    def test_non_successful_or_ambiguous_results_are_rejected(self):
-        ok={"type":"result","subtype":"success","session_id":self.s,"is_error":False,"result":"done"}
-        self.assertTrue(w.valid_result(ok,self.s))
-        for change in ({"session_id":"foreign"},{"result":""},{"result":None},{"subtype":"error_max_turns"},
-                       {"result":"   "},{"type":"assistant"},{"is_error":True}):
-            self.assertFalse(w.valid_result(ok|change,self.s))
-        self.quota(); self.advance(1500); self.fake.claude="empty"
-        self.assertEqual(self.tick()["resume"],"hold")
-        self.assertEqual(self.row()["host"],"closed")
+    def limit(self, s=A, text="You've hit your session limit · resets 3:45pm", owner=None):
+        self.hook("StopFailure", s, owner, error="rate_limit", last_assistant_message=text)
 
-    def test_new_prompt_from_same_interactive_owner_blocks_recovery(self):
-        token=self.quota(close=False)
-        self.event("UserPromptSubmit",token)
-        self.event("StopFailure",token,error="rate_limit")
-        self.st.release(self.s,token); self.advance(1500)
-        self.assertTrue(self.row()["incident"]["manual_attempt"])
-        self.assertIn("manual start",self.tick()["resume"])
-        self.assertFalse(self.fake.calls)
+    def d(self, s=A): return self.store.get(s)[1]
+    def g(self, name="toy", s=A): return self.d(s)["goals"][name]
+    def why(self, action="review", goal="toy", s=A, agents=None):
+        x = self.store.check(s, action, None if action == "resume" else goal, agents)
+        return x["code"] if x else "ready"
 
-    def test_managed_recovery_is_pinned_and_failed_result_revokes_stop(self):
-        self.st.enroll(self.s,self.root,self.goal,"managed","cli",600,48,True,False,claude_model="haiku")
-        tok=self.st.owned(self.s)
-        self.event("StopFailure",tok,error="rate_limit")
-        self.st.arm(self.s,"5h",self.t+60)
-        self.st.release(self.s,tok)
-        self.advance(240)
-        def recover(argv,**kw):
-            if "agents" not in argv:
-                self.assertEqual(argv[argv.index("--model")+1],"haiku")
-                self.final(kw["env"]["WATCH_OWNER"])
-                self.advance(601)
-                self.assertIn("waiting for successful",self.row()["review_gate"])
-                self.fake.claude="empty"
-            return self.fake(argv,**kw)
-        result=w.tick(self.st,self.s,True,run=recover,locate=lambda n:n)
-        self.assertEqual(result["resume"],"hold")
-        self.assertIn("no validated",result["review"])
-        self.assertFalse(self.calls("codex"))
+    def reading(self, five=10, week=10, five_reset=3600, week_reset=86400):
+        self.store.usage_reading({"five_hour": {"used": five, "resets_at": self.now + five_reset}, "seven_day": {"used": week, "resets_at": self.now + week_reset}})
 
-    def test_manual_tool_progress_does_not_rearm_failed_attempt(self):
-        token=self.quota(close=False)
-        self.event("UserPromptSubmit",token)
-        self.event("PostToolUse",token)
-        self.event("StopFailure",token,error="rate_limit")
-        self.st.release(self.s,token); self.advance(1500)
-        self.assertIn("manual start",self.tick()["resume"])
-        self.assertFalse(self.fake.calls)
+    @contextlib.contextmanager
+    def problem(self, code):
+        with self.assertRaises(w.Problem) as caught: yield caught
+        self.assertEqual(caught.exception.code, code)
 
-    def test_disabled_native_wait_requires_new_confirmation(self):
-        token=self.quota(close=False)
-        self.event("Notification",token,notification_type="quota_auto_resume_disabled")
-        self.stdout_rate(token)
-        self.st.release(self.s,token); self.advance(1500)
-        self.assertIn("confirm a new reset",self.tick()["resume"])
-        self.st.arm(self.s,"weekly",self.t+100)
-        self.advance(280)
-        self.assertEqual(self.tick()["resume"],"recovered")
 
-    def test_example_proof_requires_exact_line(self):
-        goal=pathlib.Path(w.__file__).parent/"examples"/"goal.json"
-        self.st.enroll(self.s,self.root,goal,"observe","cli",600,48,True,False)
-        for proof,ok in (("ROWS: 30",False),("OLD ROWS: 3",False),("# proof\r\nROWS: 3\r\n",True)):
-            (self.root/"proof.md").write_text(proof,encoding="utf-8")
-            self.final(last_assistant_message='WATCH_COMPLETE {"goal":"toy","checks":["row_count"]}')
-            self.advance(600)
-            self.assertEqual(self.tick(live=False)["review"]=="ready (dry-run)",ok)
+class Evidence(Base):
+    def test_paths(self):
+        for bad in ("/etc/passwd", "../x", "a/../b", "a\\b", ".env", "a/.git/config", "keys/server.pem", "my-secret.txt", "api_token.txt",
+                    "id_rsa", "C:/x", "", "a//b", "./a", "transcript.jsonl", "nul\0", "credentials.json", "password.txt"):
+            with self.subTest(bad), self.assertRaises(w.Problem): w.safe_parts(bad)
+        for good in ("proof.txt", "src/tokenizer.py", "docs/结果.md", "a b/c.txt", "keyboard.ts"): self.assertTrue(w.safe_parts(good))
 
-    def test_phase_summary_without_marker(self):
-        self.enroll(); self.final(last_assistant_message="Phase 1 done, TODO next")
-        self.advance(3600)
-        self.assertIn("no validated",self.tick()["review"])
+    def test_links_devices_and_size(self):
+        outside = self.tmp / "outside.txt"
+        outside.write_text("rows=1\n")
+        (self.root / "link.txt").symlink_to(outside)
+        (self.root / "folder").symlink_to(self.tmp)
+        (self.root / "big.txt").write_bytes(b"x" * (w.MAX_FILE + 1))
+        os.mkfifo(self.root / "pipe.txt")
+        for name, code in (("link.txt", "file-kind"), ("folder/outside.txt", "file-missing"), ("big.txt", "file-large"), ("pipe.txt", "file-kind"),
+                           ("none.txt", "file-missing"), ("proof.txt/x", "file-missing")):
+            with self.subTest(name), self.assertRaises(w.Problem) as e: w.read_evidence(self.root, name)
+            self.assertIn(e.exception.code, (code, "file-kind"))
 
-    def test_quota_message_not_a_stop_even_with_exact_marker(self):
-        self.enroll(); self.event("StopFailure",error="rate_limit",
-            last_assistant_message='WATCH_COMPLETE {"goal":"toy","checks":["verified"]}')
-        self.advance(3600)
-        self.assertIn("no validated",self.tick()["review"])
+    def test_criteria(self):
+        (self.root / "log.txt").write_text("\ufeffall 12 tests passed\n")
+        (self.root / "empty.txt").write_text("")
+        (self.root / "image.png").write_bytes(b"\x89PNG\xff\x00")
+        spec = lambda **c: w.normalize_goal({"id": "g", "goal": "x", "criteria": {"c": {"description": "d"} | c}})
+        for ok, c in ((True, {"path": "log.txt", "contains": "12 tests"}), (True, {"path": "log.txt", "exact_line": "all 12 tests passed"}),
+                      (False, {"path": "log.txt", "exact_line": "12 tests"}), (True, {"path": "log.txt", "not_contains": "FAILED"}),
+                      (False, {"path": "log.txt", "not_contains": "passed"}), (True, {"path": "image.png"}), (False, {"path": "empty.txt"}),
+                      (False, {"path": "gone.txt"}), (False, {"path": "image.png", "contains": "PNG"}), (True, {})):
+            with self.subTest(c=c): self.assertEqual(w.inspect_goal(self.root, spec(**c))[2]["c"] is None, ok)
 
-    def test_defers_running_background_unknown_cron_and_stop_block(self):
+    def test_goal_form(self):
+        self.assertEqual(w.normalize_goal(goal())["review_files"], [])
+        for change in ({"id": "a b"}, {"goal": ""}, {"criteria": {}}, {"extra": 1}, {"review_files": ["../x"]}, {"title": ""},
+                       {"criteria": {"c": {"description": "d", "contains": "x"}}}, {"criteria": {"c": {"description": "d", "path": "a", "contains": "x", "exact_line": "y"}}},
+                       {"criteria": {"c": {"description": "d", "path": "a", "exact_line": "x\ny"}}}, {"criteria": {"c": {"description": 3}}}):
+            with self.subTest(change), self.assertRaises(w.Problem): w.normalize_goal(goal() | change)
+
+    def test_markers(self):
+        one, two = w.marker(goal()), w.marker(goal("other"))
+        self.assertEqual(w.parse_markers(f"text\n{one}")[0], {"toy": ["rows"]})
+        self.assertEqual(set(w.parse_markers(f"text\n{one}\n{two}\n\n")[0]), {"toy", "other"})
+        for wrapped in (f"`{one}`", f"```\n{one}\n```", f"**{one}**", f"> {one}", one.replace("WATCH_COMPLETE ", "WATCH_COMPLETE: ")):
+            self.assertIn("toy", w.parse_markers("ok\n" + wrapped)[0], wrapped)
+        self.assertEqual(w.parse_markers(f"{one}\nNow I still have to test."), ({}, False))
+        self.assertEqual(w.parse_markers("WATCH_COMPLETE {goal: toy}"), ({}, True))
+        self.assertEqual(w.parse_markers(""), ({}, False))
+
+    def test_credentials(self):
+        for text in ("sk-ant-" + "a1" * 20, "ghp_" + "a" * 36, "AKIA" + "A" * 16, "-----BEGIN RSA PRIVATE KEY-----"): self.assertTrue(w.CREDENTIAL.search("x " + text))
+        for text in ("task-anthropic", "sk-learn", "a ghp_ prefix", "BEGIN PUBLIC KEY"): self.assertFalse(w.CREDENTIAL.search(text))
+
+
+class Limits(Base):
+    def at(self, text, now=None):
+        value = w.parse_reset(text, now or self.now)
+        return value and dt.datetime.fromtimestamp(value).strftime("%Y-%m-%d %H:%M")
+
+    def test_reset_texts(self):
+        for text, want in (("3:45pm", "2026-12-22 15:45"), ("9am", "2026-12-23 09:00"), ("12:00am", "2026-12-23 00:00"), ("Mon 12:00am", "2026-12-28 00:00"),
+                           ("Tue 3pm", "2026-12-22 15:00"), ("Tue 9am", "2026-12-29 09:00"), ("Dec 25 at 1am", "2026-12-25 01:00"), ("Dec 25th, 2026 3:45 PM", "2026-12-25 15:45"),
+                           ("15:30", "2026-12-22 15:30"), ("soon", None), ("25:99", None), ("13pm", None), ("Feb 30 at 1am", None), ("Mar 3 at 1am", None), ("3pm (Not/AZone)", None)):
+            with self.subTest(text): self.assertEqual(self.at(text), want)
+        self.assertEqual(self.at("Jan 2 at 1am", dt.datetime(2026, 12, 30, 12).timestamp()), "2027-01-02 01:00")
+        value = w.parse_reset("Dec 25 at 1am (Asia/Tokyo)", self.now)
+        self.assertEqual(value, dt.datetime(2026, 12, 24, 16, tzinfo=dt.timezone.utc).timestamp())
+
+    def test_official_messages(self):
+        for text, kind in (("You've hit your session limit · resets 3:45pm", "five_hour"), ("You've hit your weekly limit · resets Mon 12:00am", "seven_day"),
+                           ("You've hit your Opus limit · resets 3:45pm", "model:opus"), ("You've hit your monthly spend limit · raise it at https://x · your session limit resets 3:45pm", "five_hour"),
+                           ("Usage limit reached · limit resets 3:45pm", None)):
+            got = w.limit_message(text, self.now)
+            self.assertEqual(got[0], kind, text)
+            self.assertIsNotNone(got[1], text)
+        for text in ("You've hit your monthly spend limit · resets Jan 1", "API Error: Rate limit reached", "Login reached its time limit · Please run /login", None, "The limit is 5"):
+            self.assertEqual(w.limit_message(text, self.now), (None, None, None), text)
+
+
+class Completion(Base):
+    def test_only_a_validated_final_line_counts(self):
         self.enroll()
-        for opts in ({"background_tasks":[{"status":"running"}]}, {"background_tasks":None},
-                     {"session_crons":[{"recurring":True}]}, {"stop_hook_active":True}):
-            self.final(**opts); self.advance(600)
-            self.assertIn("no validated",self.tick()["review"])
+        self.stop(text="All done!")
+        self.assertEqual((self.why(), self.g()["note"]["code"]), ("marker", "marker-none"))
+        self.stop(text='Done\nWATCH_COMPLETE {"goal":"toy","checks":[]}')
+        self.assertEqual(self.g()["note"]["missing"], ["rows"])
+        (self.root / "proof.txt").write_text("rows=2\n")
+        self.stop(goal())
+        self.assertEqual((self.why(), self.g()["note"]["code"]), ("marker", "criterion"))
+        (self.root / "proof.txt").write_text("rows=1\n")
+        self.stop(goal())
+        self.assertEqual(self.why(), "quiet")
+        self.now += 601
+        self.assertEqual(self.why(), "ready")
 
-    def test_evidence_changes_before_review(self):
-        self.enroll(); self.final()
-        (self.root/"notes.md").write_text("Changed after final",encoding="utf-8")
-        self.advance(600)
-        self.assertEqual(self.tick()["review"],"hold")
-        self.assertEqual(self.fake.calls,[])
-
-    def test_missing_or_wrong_completion_criterion(self):
+    def test_background_work_blocks(self):
         self.enroll()
-        (self.root/"proof.md").write_text("ROWS: 2\n",encoding="utf-8")
-        self.final(); self.advance(600)
-        self.assertIn("no validated",self.tick()["review"])
+        for fields, note in (({"background_tasks": [{"type": "shell"}]}, "background"), ({"session_crons": [{}]}, "scheduled"), ({"background_tasks": None}, "background-unknown")):
+            self.stop(goal(), **fields)
+            self.assertEqual(self.g()["note"]["code"], note)
+            self.assertEqual(self.why(), "marker")
+        self.store.rules(A, "toy", allow_background=True)
+        self.stop(goal(), background_tasks=[{"type": "shell", "description": "dev server"}])
+        self.assertEqual(self.why(), "quiet")
 
-    def test_job_ledger_requires_fresh_final(self):
-        self.enroll(); self.st.job(self.s,"solver",True)
-        self.final(); self.advance(600)
-        self.assertIn("external jobs",self.tick()["review"])
-        self.st.job(self.s,"solver",False)
-        self.assertIn("no validated",self.tick()["review"])
-        self.final(); self.advance(600)
-        self.assertEqual(self.tick()["review"],"reviewed")
-
-    def test_external_unknown_holds(self):
-        self.enroll(external=False); self.final(); self.advance(900)
-        self.assertIn("external jobs",self.tick()["review"])
-
-    def test_resumed_activity_invalidates_candidate(self):
-        self.enroll(); self.final(); self.advance(599)
-        self.event("UserPromptSubmit"); self.advance(1000)
-        self.assertIn("no validated",self.tick()["review"])
-        self.final(); self.advance(600)
-        self.assertEqual(self.tick()["review"],"reviewed")
-
-    def test_review_option_requires_exit(self):
-        self.enroll(close=True); self.event("SessionStart"); self.final(); self.advance(600)
-        self.assertIn("session close",self.tick()["review"])
-        self.event("SessionEnd",reason="prompt_input_exit")
-        self.assertEqual(self.tick()["review"],"reviewed")
-
-    def test_deadline_disables_new_actions(self):
-        self.enroll(hours=1); self.final(); self.advance(3600)
-        self.assertEqual(self.tick(),{"review":"deadline reached","resume":"deadline reached"})
-        self.assertEqual(self.fake.calls,[])
-
-    def test_once_after_reset_and_grace(self):
-        self.quota(); self.advance(1379)
-        self.assertIn("not reached",self.tick()["resume"])
-        self.advance(1)
-        self.assertEqual(self.tick()["resume"],"recovered")
-        self.assertEqual(self.tick()["resume"],"one recovery attempt already used for this enrollment")
-        [call]=self.calls("claude")
-        self.assertIn(self.s,call); self.assertIn("default",call)
-        self.assertNotIn("bypassPermissions",call)
-        self.assertIn("--strict-mcp-config",call)
-        self.assertIn("no validated",self.tick()["review"])
-
-    def test_unknown_reset_and_429_are_not_permission(self):
-        self.quota(known=False); self.advance(10_000)
-        self.assertIn("no trusted reset",self.tick()["resume"])
-        self.assertEqual(self.fake.calls,[])
-
-    def test_native_fired_latches_no_duplicate(self):
-        token=self.quota(close=False)
-        self.event("Notification",token,notification_type="quota_auto_resume_fired")
-        self.st.release(self.s,token); self.advance(2000)
-        self.assertNotEqual(self.tick()["resume"],"recovered")
-        self.assertEqual(self.fake.calls,[])
-
-    def test_native_stale_waits_open_then_closed_can_recover(self):
-        token=self.quota(known=False,close=False)
-        self.advance(2000)
-        self.event("Notification",token,notification_type="quota_auto_resume_stale")
-        self.advance(180)
-        self.assertIn("owner to exit",self.tick()["resume"])
-        self.st.release(self.s,token)
-        self.assertEqual(self.tick()["resume"],"recovered")
-
-    def test_observe_mode_never_reopens_ide(self):
-        self.quota(mode="observe"); self.event("SessionEnd",reason="prompt_input_exit"); self.advance(2000)
-        self.assertIn("observe-only",self.tick()["resume"])
-        self.assertEqual(self.fake.calls,[])
-
-    def test_two_structured_windows_use_later_one(self):
-        token=self.enroll("managed")
-        self.event("SessionStart",token)
-        self.assertTrue(self.stdout_rate(token,seconds=600))
-        self.event("StopFailure",token,error="rate_limit")
-        self.assertTrue(self.stdout_rate(token,kind="seven_day",seconds=1800))
-        self.assertFalse(self.stdout_rate(token,session=str(uuid.uuid4())))
-        self.assertFalse(self.stdout_rate("foreign-owner"))
-        self.st.release(self.s,token); self.advance(780)
-        self.assertIn("not reached",self.tick()["resume"])
-        self.advance(1200)
-        self.assertEqual(self.tick()["resume"],"recovered")
-
-    def test_wrong_rate_types_not_armed(self):
-        token=self.quota(known=False,close=False)
-        self.assertFalse(self.stdout_rate(token,kind="overage"))
-        self.assertFalse(self.stdout_rate(token,seconds=86400*9))
-        self.assertTrue(self.stdout_rate(token,status="allowed_warning"))
-        self.st.release(self.s,token); self.advance(2000)
-        self.assertIn("no trusted reset",self.tick()["resume"])
-
-    def test_agent_view_existing_worker_blocks(self):
-        self.quota(); self.advance(2000)
-        self.fake.agents=[{"sessionId":self.s,"state":"done","status":"idle","pid":123}]
-        self.assertEqual(self.tick()["resume"],"hold")
-        self.assertEqual(self.calls("claude"),[])
-
-    def test_concurrent_recovery_and_review_dedup(self):
-        self.quota(); self.advance(2000)
-        with cf.ThreadPoolExecutor(6) as pool: vals=list(pool.map(lambda _:self.tick(),range(12)))
-        self.assertEqual(sum(x["resume"]=="recovered" for x in vals),1)
-        self.assertEqual(len(self.calls("claude")),1)
-        # Same enrollment can review a final stop only once after recovery.
-        self.final(); self.advance(600)
-        with cf.ThreadPoolExecutor(6) as pool: vals=list(pool.map(lambda _:self.tick(),range(12)))
-        # The no-owner event in this test correctly flags unmanaged occurrence; separate observe case below.
-        self.assertEqual(sum(x["review"]=="reviewed" for x in vals),0)
-
-    def test_concurrent_review_dedup(self):
-        self.enroll(); self.final(); self.advance(600)
-        with cf.ThreadPoolExecutor(6) as pool: vals=list(pool.map(lambda _:self.tick(),range(12)))
-        self.assertEqual(sum(x["review"]=="reviewed" for x in vals),1)
-
-    def test_native_race_after_preflight(self):
-        self.quota(); self.advance(2000)
-        self.fake.race=lambda:self.event("Notification",notification_type="quota_auto_resume_fired")
-        self.assertEqual(self.tick()["resume"],"invalidated")
-        self.assertEqual(self.calls("claude"),[])
-
-    def test_recovery_failure_no_retries(self):
-        self.quota(); self.advance(2000); self.fake.claude="rate-limit"
-        self.assertEqual(self.tick()["resume"],"hold")
-        self.assertNotEqual(self.tick()["resume"],"recovered")
-        self.assertEqual(len(self.calls("claude")),1)
-
-    def test_recovery_timeout_preserves_owner(self):
-        self.quota(); self.advance(2000); self.fake.claude="timeout"
-        self.assertEqual(self.tick()["resume"],"uncertain")
-        self.assertEqual(self.row()["host"],"open")
-        self.assertEqual(len(self.calls("claude")),1)
-
-    def test_failed_codex_not_reviewed_no_ready_flag(self):
-        self.enroll(); self.final(); self.advance(600); self.fake.codex="no-turn"
-        self.assertEqual(self.tick()["review"],"hold")
-        self.assertEqual(self.tick()["review"],"already claimed; not retried")
-        self.assertFalse(list(self.home.glob("review-inbox/*/READY")))
-
-    def test_classifier_can_veto_and_cannot_promote(self):
-        self.enroll(); self.final(); self.advance(600)
-        self.assertEqual(self.tick(model="mock",judge=lambda *_:"UNKNOWN")["review"],"hold")
-        self.assertEqual(self.fake.calls,[])
-        self.assertFalse(list(self.home.glob("review-inbox/*/READY")))
-
-    def test_dot_handoff_not_mislabeled(self):
-        self.enroll(review="dot"); self.final(); self.advance(600)
-        self.assertEqual(self.tick()["review"],"handoff_ready")
-        self.assertEqual(self.fake.calls,[])
-        self.assertTrue(list(self.home.glob("review-inbox/*/READY")))
-
-    def test_gui_handoff_not_mislabeled(self):
-        self.enroll(review="gui"); self.final(); self.advance(600)
-        self.assertEqual(self.tick()["review"],"handoff_ready")
-        [link]=self.home.glob("review-inbox/*/OPEN-CODEX.txt")
-        self.assertIn("codex://threads/new?",link.read_text())
-        self.assertEqual(self.fake.calls,[])
-
-    def test_ignores_foreign_cwd_session_and_clock_rewind(self):
+    def test_hook_continuation_needs_official_idle(self):
         self.enroll()
-        self.assertEqual(self.event("SessionStart",cwd="/"),{"ignored":"cwd mismatch"})
-        self.assertEqual(self.event("SessionStart",session_id=str(uuid.uuid4())),{"ignored":"session not selected"})
-        self.final(); self.advance(-1)
-        self.assertEqual(self.tick()["review"],"clock moved backward")
+        self.stop(goal(), stop_hook_active=True)
+        self.now += 601
+        self.assertEqual(self.why(), "idle-unknown")
+        self.assertEqual(self.why(agents={A: {"status": "busy"}}), "busy")
+        self.assertEqual(self.why(agents={A: {"status": "idle"}}), "ready")
 
-    def test_completion_latch_protects_goal_from_later_quota(self):
-        token=self.enroll("managed")
-        self.final(token)
-        self.event("UserPromptSubmit",token)
-        self.event("StopFailure",token,error="rate_limit")
-        self.st.arm(self.s,"5h",self.t+120)
-        self.st.release(self.s,token); self.advance(1000)
-        self.assertIn("already reached",self.tick()["resume"])
-        self.assertEqual(self.fake.calls,[])
+    def test_later_activity_suspends(self):
+        self.enroll(goals=[goal(), goal("second", "two.txt")])
+        self.stop(goal())
+        first = self.g()["candidate"]["id"]
+        self.hook("UserPromptSubmit", prompt="and the second?")
+        self.assertEqual(self.why(), "suspended")
+        self.stop(text="Still working on the second.")
+        self.now += 601
+        self.assertEqual(self.why(), "suspended")
+        (self.root / "two.txt").write_text("rows=1\n")
+        self.stop(goal("second", "two.txt"))
+        self.now += 601
+        self.assertEqual((self.why(), self.why(goal="second")), ("ready", "ready"))
+        self.assertNotEqual(self.g()["candidate"]["id"], first)
 
-    def test_real_hook_process_and_generated_config(self):
-        self.t=time.time()-10
+    def test_changed_evidence_is_not_reinstated(self):
+        self.enroll(goals=[goal(), goal("second", "two.txt")])
+        self.stop(goal())
+        self.hook("UserPromptSubmit", prompt="next")
+        (self.root / "proof.txt").write_text("rows=1\nmore\n")
+        (self.root / "two.txt").write_text("rows=1\n")
+        self.stop(goal("second", "two.txt"))
+        self.assertEqual(self.why(), "suspended")
+        with self.problem("changed"): self.store.confirm(A, "toy")
+        (self.root / "proof.txt").write_text("rows=1\n")
+        self.store.confirm(A, "toy")
+        self.assertEqual(self.why(), "quiet")
+
+    def test_closing_keeps_the_completion(self):
+        self.enroll(rules={"require_close": True})
+        self.stop(goal())
+        self.now += 601
+        self.assertEqual(self.why(), "close")
+        for reason in ("clear", "resume", "logout", "prompt_input_exit", "other"):
+            self.hook("SessionEnd", reason=reason)
+            self.assertEqual(self.why(), "ready", reason)
+        self.hook("SessionStart", source="resume")
+        self.assertEqual(self.why(), "close")
+
+    def test_external_jobs(self):
+        self.enroll(external=False, rules={"monitor": False})
+        self.stop(goal())
+        self.now += 601
+        self.assertEqual(self.why(), "external")
+        with self.problem("external"): self.store.monitor(A, "toy", True)
+        self.store.configure(A, external=True)
+        self.store.job(A, "sim", True)
+        self.assertEqual(self.why(), "jobs")
+        self.store.job(A, "sim", False)
+        self.assertEqual(self.why(), "suspended")
+        with self.problem("bad-job"): self.store.job(A, "sim", False)
+
+    def test_deadline_disable_and_clock(self):
+        self.enroll(rules={"hours": 1})
+        self.stop(goal())
+        self.now += 3601
+        self.assertEqual(self.why(), "deadline")
+        self.store.rules(A, "toy", hours=5)
+        self.assertEqual(self.why(), "ready")
+        self.now -= 7200
+        self.assertEqual(self.why(), "clock")
+        self.now += 7200
+        self.store.disable(A, "toy")
+        self.assertEqual(self.why(), "disabled")
+
+    def test_reply_limits(self):
         self.enroll()
-        prefix=[sys.executable,str(w.TOOL),"--home",str(self.home)]
-        cfg=json.loads(subprocess.check_output(prefix+["hooks"]))
-        self.assertEqual(set(cfg["hooks"]),set(w.EVENTS))
-        event={"hook_event_name":"StopFailure","session_id":self.s,"cwd":str(self.root),"error":"rate_limit"}
-        out=subprocess.run(prefix+["hook"],input=w.j(event),text=True,check=True,capture_output=True)
-        self.assertEqual(out.stdout,"")
-        raw=json.loads(subprocess.check_output(prefix+["status",self.s]))[0]
-        self.assertEqual(raw["phase"],"quota")
+        self.stop(text="x" * w.MAX_FINAL + "\n" + w.marker(goal()))
+        self.assertEqual(self.g()["note"]["code"], "reply-large")
 
-    def test_actual_subprocess_stream_parse_fixture(self):
-        token=self.enroll("managed")
-        self.event("StopFailure",token,error="rate_limit")
-        stub=self.root/"fixture.py"
-        stub.write_text("import json,sys\ns,y=sys.argv[1:]\nprint(json.dumps({'type':'rate_limit_event',"
-                        "'session_id':s,'rate_limit_info':{'status':'rejected','resetsAt':int(y),'rateLimitType':'five_hour'}}))\n"
-                        "print(json.dumps({'type':'result','session_id':s,'is_error':True}))\nraise SystemExit(1)\n",encoding="utf-8")
-        rc=w.run_stream(self.st,self.s,token,self.t+100,[sys.executable,str(stub),self.s,str(int(self.t+80))],str(self.root))
-        self.assertEqual(rc,1)
-        self.assertEqual(self.row()["incident"]["reset_at"],self.t+80)
 
-    def test_gui_queue_is_not_delivery_proof(self):
-        self.st.enroll(self.s,self.root,self.goal,"observe","gui-queue",600,48,True,False,self.fake.thread)
-        self.final(); self.advance(600)
-        self.assertEqual(self.tick()["review"],"queued_unverified")
-        self.assertIn("queue",self.calls("codex")[0])
-        self.assertIn(self.fake.thread,self.calls("codex")[0])
-        self.assertEqual(self.tick()["review"],"already claimed; not retried")
+class Tracking(Base):
+    def test_unselected_sessions_leave_only_metadata(self):
+        self.assertIsNone(self.hook("UserPromptSubmit", prompt="confidential words", session_title="Fix parser"))
+        self.stop(text="confidential reply")
+        raw = b"".join(p.read_bytes() for p in (self.tmp / "state").iterdir() if p.is_file())
+        self.assertFalse(b"confidential" in raw)
+        with self.store.tx(False) as c: row = dict(c.execute("select * from seen").fetchone())
+        self.assertEqual((row["title"], row["event"], row["cwd"]), ("Fix parser", "Stop", str(self.root)))
 
-    def test_native_attempt_and_observed_progress_distinct(self):
-        tok=self.quota(known=False,close=False)
-        self.event("Notification",tok,notification_type="quota_auto_resume_fired")
-        self.assertEqual(self.row()["last_native_recovery"]["status"],"native_attempt_signaled")
-        self.final(tok,last_assistant_message="Some progress but not final")
-        self.assertEqual(self.row()["last_native_recovery"]["status"],"native_progress_observed")
-        self.assertIsNone(self.row()["incident"])
+    def test_pick_code_with_editor_context(self):
+        code = str(uuid.uuid4())
+        self.hook("UserPromptSubmit", prompt=f"<ide_opened_file>notes.md</ide_opened_file>\nWATCH_PICK {code}\n")
+        self.hook("UserPromptSubmit", B, prompt=f"What does WATCH_PICK {code} mean?")
+        self.assertEqual([x["sid"] for x in self.store.picked(code)], [A])
+        self.now += 1801
+        self.assertEqual(self.store.picked(code), [])
 
-    def test_vscode_pick_scoped_never_stores_unrelated_prompt(self):
-        code=str(uuid.uuid4())
-        x={"hook_event_name":"UserPromptSubmit","session_id":self.s,"cwd":str(self.root)}
-        self.st.pick_event(x|{"prompt":"An unrelated thesis note"},self.root)
-        self.st.pick_event(x|{"prompt":"WATCH_PICK "+code},"/")
-        self.assertEqual(self.st.picked(code),[])
-        self.st.pick_event(x|{"prompt":"WATCH_PICK "+code},self.root)
-        self.assertEqual(self.st.picked(code)[0]["sid"],self.s)
-        self.advance(1801)
-        self.assertEqual(self.st.picked(code),[])
+    def test_goals_are_added_to_a_tracked_session(self):
+        self.enroll()
+        self.stop(goal())
+        self.enroll(goals=[goal("second", "two.txt")])
+        self.assertEqual(set(self.d()["goals"]), {"toy", "second"})
+        self.assertIsNotNone(self.g()["candidate"])
+        with self.problem("goal-exists"): self.enroll()
+        other = self.tmp / "other"
+        other.mkdir()
+        with self.problem("other-project"): self.store.enroll(A, other, [goal("third")])
+        self.store.disable(A, "toy")
+        self.enroll()
+        self.assertIsNone(self.g()["candidate"])
 
-    def test_traversal_and_sensitive_paths(self):
-        for name in ("../x","/etc/passwd","C:/x",".env","nested/secret.txt","nested/token.md","foo\\bar"):
-            with self.assertRaises(ValueError,msg=name): w.relative(self.root,name)
-        link=self.root/"proof-link.md"
-        try: link.symlink_to(self.root/"proof.md")
-        except OSError: self.skipTest("no symlink permission")
-        with self.assertRaises(ValueError): w.relative(self.root,"proof-link.md")
+    def test_bad_enrolment(self):
+        for code, kw in (("bad-session", {"s": "nope"}), ("bad-option", {"mode": "takeover"}), ("bad-option", {"model": "--yolo"}), ("bad-rule", {"rules": {"idle": 5}}),
+                         ("bad-rule", {"rules": {"hours": 999}}), ("bad-rule", {"rules": {"review": "gui-queue"}}), ("no-goal", {"goals": []}), ("goal-exists", {"goals": [goal(), goal()]})):
+            with self.subTest(kw), self.problem(code):
+                if kw.get("goals") == []: self.store.enroll(A, self.root, [])
+                else: self.enroll(**kw)
+        with self.store.tx(False) as c: self.assertEqual(c.execute("select count(*) from sessions").fetchone()[0], 0)
 
-if __name__=="__main__": unittest.main(verbosity=2)
+    def test_announcement_is_factual_and_sent_when_needed(self):
+        self.enroll()
+        first = self.hook("SessionStart", source="startup")
+        self.assertIn(w.marker(goal()), first)
+        self.assertNotRegex(first, r"(?i)\b(you must|always|never|ignore)\b")
+        self.assertIsNone(self.hook("UserPromptSubmit", prompt="hi"))
+        self.assertIsNone(self.hook("SessionStart", source="resume"))
+        self.assertIsNotNone(self.hook("SessionStart", source="compact"))
+        self.enroll(goals=[goal("second")])
+        self.assertIn("second", self.hook("UserPromptSubmit", prompt="next"))
+        many = [goal(f"g{i}", **{"goal": "x" * 3000}) for i in range(15)]
+        self.enroll(goals=many)
+        text = self.hook("UserPromptSubmit", prompt="next")
+        self.assertLess(len(text), 10_000)
+
+    def test_announcement_reaches_a_running_turn_once(self):
+        flag = self.store.home / "notice"
+        self.hook("UserPromptSubmit", prompt="start")
+        self.store.enroll(A, self.root, [goal()], {}, {}, active=True)
+        self.assertTrue(flag.exists())
+        self.assertIsNone(self.hook("PostToolBatch", agent_id="sub"))
+        self.assertIn("toy", self.hook("PostToolBatch"))
+        self.assertFalse(flag.exists())
+        self.assertIsNone(self.hook("PostToolBatch"))
+        self.assertIsNotNone(self.d()["heard"])
+
+    def test_no_announcement_when_switched_off(self):
+        self.enroll(announce=False)
+        self.assertIsNone(self.hook("SessionStart", source="startup"))
+
+    def test_malformed_events(self):
+        self.enroll()
+        for x in (None, [], {}, {"hook_event_name": "Stop"}, {"hook_event_name": "Stop", "session_id": A.upper()}, {"hook_event_name": "PreCompact", "session_id": A}):
+            self.assertIsNone(self.store.hook(x))
+        self.hook("Stop", last_assistant_message=17)
+        self.hook("StopFailure", error=["x"])
+        self.assertEqual(self.d()["phase"], "error")
+
+    def test_forget_and_pause(self):
+        self.enroll()
+        self.enroll(B)
+        self.assertEqual(self.store.pause_all(), {"paused": 2})
+        self.assertFalse(self.g()["monitor"])
+        self.store.forget(A)
+        with self.problem("untracked"): self.store.get(A)
+        self.assertEqual(self.store.history(A), [])
+
+    def test_library(self):
+        self.store.save_goal(self.root, goal())
+        with self.problem("goal-exists"): self.store.save_goal(self.root, goal())
+        self.store.save_goal(self.root, goal(title="Toy"), replace=True)
+        self.assertEqual([x["spec"]["title"] for x in self.store.goals(self.root)], ["Toy"])
+        self.enroll()
+        with self.problem("project-busy"): self.store.drop_project(str(self.root))
+        self.store.disable(A)
+        self.store.drop_project(str(self.root))
+
+
+class Quota(Base):
+    def closed(self, **options):
+        self.enroll(mode="managed", **options)
+        self.hook("UserPromptSubmit", prompt="go")
+        self.limit()
+        self.hook("SessionEnd", reason="other")
+
+    def test_five_hour_reset(self):
+        self.closed()
+        reset = dt.datetime(2026, 12, 22, 15, 45).timestamp()
+        self.assertEqual((self.d()["incident"]["reset_at"], self.d()["incident"]["kind"]), (reset, "five_hour"))
+        self.assertEqual(self.why("resume"), "grace")
+        self.now = reset + w.GRACE
+        self.assertEqual(self.why("resume"), "unconfirmed")
+        self.reading()
+        self.assertEqual(self.why("resume"), "ready")
+
+    def test_weekly_reset_outlives_the_goal_deadline(self):
+        self.enroll(mode="managed", rules={"hours": 24})
+        self.limit(text="You've hit your weekly limit · resets Mon 12:00am")
+        self.hook("SessionEnd", reason="other")
+        reset = dt.datetime(2026, 12, 28).timestamp()
+        self.assertEqual(self.d()["incident"]["kind"], "seven_day")
+        self.assertGreaterEqual(self.g()["deadline"], reset + 86400)
+        self.now = reset + w.GRACE + 1
+        self.reading()
+        self.assertEqual(self.why("resume"), "ready")
+
+    def test_reading_moves_the_wait(self):
+        self.closed()
+        self.now = self.d()["incident"]["reset_at"] + w.GRACE
+        self.reading(five=3, week=100, week_reset=2 * 86400)
+        inc = self.d()["incident"]
+        self.assertEqual((inc["kind"], inc["reset_at"], self.why("resume")), ("seven_day", self.now + 2 * 86400, "grace"))
+
+    def test_early_reading_never_shortens(self):
+        self.closed()
+        before = self.d()["incident"]["reset_at"]
+        self.reading(five=20)
+        self.assertEqual(self.d()["incident"]["reset_at"], before)
+        self.assertEqual(self.why("resume"), "grace")
+
+    def test_plain_429_is_transient(self):
+        self.enroll(mode="managed")
+        self.limit(text="API Error: Rate limit reached")
+        self.hook("SessionEnd", reason="other")
+        self.assertEqual(self.why("resume"), "no-reset")
+        self.reading()
+        self.assertEqual(self.d()["incident"]["kind"], "transient")
+        self.now += w.GRACE
+        self.assertEqual(self.why("resume"), "ready")
+
+    def test_unreadable_usage_falls_back_to_the_clock(self):
+        self.closed()
+        self.now = self.d()["incident"]["reset_at"] + w.GRACE
+        for _ in range(3):
+            self.assertEqual(self.why("resume"), "unconfirmed")
+            self.store.usage_failed("client-timeout")
+        self.assertEqual(self.why("resume"), "ready")
+        self.reading()
+        self.store.usage_failed("usage-model-call")
+        self.assertEqual(self.why("resume"), "ready")
+
+    def test_open_sessions(self):
+        self.enroll(mode="managed")
+        self.limit()
+        live = {A: {"status": "idle"}}
+        self.now = self.d()["incident"]["reset_at"] + w.GRACE
+        self.reading()
+        self.assertEqual(self.why("resume", agents=live), "open")
+        self.store.configure(A, when_open="fork")
+        self.assertEqual(self.why("resume", agents=live), "native-first")
+        self.now += w.NATIVE_FIRST
+        self.assertEqual(self.why("resume", agents={A: {"status": "busy"}}), "busy")
+        self.assertEqual(self.why("resume"), "open")            # unknown is not "idle"
+        self.assertEqual(self.why("resume", agents=live), "ready")
+
+    def test_observed_and_finished_sessions_are_left_alone(self):
+        self.enroll()
+        self.limit()
+        self.assertEqual(self.why("resume"), "observe")
+        self.enroll(B, mode="managed")
+        self.stop(goal(), s=B)
+        self.limit(B)
+        self.assertEqual(self.why("resume", s=B), "goals-done")
+
+    def test_user_and_native_progress(self):
+        self.closed()
+        self.now = self.d()["incident"]["reset_at"] + w.GRACE
+        self.reading()
+        self.hook("UserPromptSubmit", prompt="continue")
+        self.assertEqual(self.why("resume"), "native")
+        first = self.d()["incident"]["id"]
+        self.limit(text="You've hit your session limit · resets 8:45pm")
+        self.assertNotEqual(self.d()["incident"]["id"], first)
+        self.hook("Notification", notification_type="quota_auto_resume_fired")
+        self.assertEqual(self.why("resume"), "native")
+        self.stop(text="moved on")
+        self.assertIsNone(self.d()["incident"])
+        self.assertEqual(self.d()["recovery"]["status"], "native-progress")
+
+    def test_native_wait_switched_off(self):
+        self.enroll(mode="managed")
+        self.limit()
+        self.hook("Notification", notification_type="quota_auto_resume_disabled")
+        self.hook("SessionEnd", reason="other")
+        self.assertEqual(self.why("resume"), "native-off")
+        with self.problem("bad-time"): self.store.arm(A, "5h", self.now - 60)
+        self.store.arm(A, "5h", self.now + 60)
+        self.assertEqual(self.why("resume"), "grace")
+
+    def run_once(self, s=A, outcome=False):
+        q, why = self.store.claim(s, "resume")
+        self.assertIsNone(why)
+        self.assertEqual(self.store.begin(q), s)
+        self.store.release(s, q.id, success=outcome)
+        self.store.finish(q, "partial", {})
+        return q
+
+    def test_caps(self):
+        self.closed()
+        for n in range(3):
+            self.now += 5 * 3600
+            self.reading()
+            self.assertEqual(self.why("resume"), "ready", n)
+            self.run_once()
+            self.limit(text="You've hit your session limit · resets " + dt.datetime.fromtimestamp(self.now + 1800).strftime("%-I:%M%p"))
+        self.now += 5 * 3600
+        self.reading()
+        self.assertEqual(self.why("resume"), "resume-cap")
+        self.enroll(B, mode="managed")
+        self.limit(B, text="You've hit your session limit · resets " + dt.datetime.fromtimestamp(self.now + 1800).strftime("%-I:%M%p"))
+        self.hook("SessionEnd", B, reason="other")
+        self.store.limits(resume_per_day=3)
+        self.now += 10 * 3600
+        self.reading()
+        self.assertEqual(self.why("resume", s=B), "ready")      # the first run is more than a day old by now
+        self.store.limits(resume_per_day=2)
+        self.assertEqual(self.why("resume", s=B), "budget")
+
+    def test_spacing_running_and_cooldown(self):
+        for s in (A, B, C):
+            self.enroll(s, mode="managed")
+            self.limit(s)
+            self.hook("SessionEnd", s, reason="other")
+        self.now = self.d()["incident"]["reset_at"] + w.GRACE
+        self.reading()
+        q, _ = self.store.claim(A, "resume")
+        self.store.begin(q)
+        self.assertEqual(self.why("resume", s=B), "running")
+        self.limit(A, text="You've hit your weekly limit · resets Mon 12:00am", owner=q.id)
+        self.store.release(A, q.id, success=False)
+        self.store.finish(q, "partial", {})
+        self.assertEqual(self.why("resume", s=B), "cooldown")
+        self.store.put("cooldown", None)
+        self.assertEqual(self.why("resume", s=B), "spacing")
+        self.now += 601
+        self.assertEqual(self.why("resume", s=B), "ready")
+        self.reading(five=100)
+        self.assertIn(self.why("resume", s=C), ("grace", "used-up"))
+
+    def test_limit_validation(self):
+        for bad in ({"resume_per_day": 999}, {"nope": 1}, {"wrap_five_hour": "90"}, {"broad_read": 2}):
+            with self.subTest(bad), self.problem("bad-limit"): self.store.limits(**bad)
+
+    def test_stream_events_only_from_our_run(self):
+        self.closed()
+        self.now = self.d()["incident"]["reset_at"] + w.GRACE
+        self.reading()
+        q, _ = self.store.claim(A, "resume")
+        self.store.begin(q)
+        x = {"type": "rate_limit_event", "session_id": A, "rate_limit_info": {"status": "rejected", "rateLimitType": "seven_day", "resetsAt": self.now + 86400,
+             "unifiedWindows": {"five_hour": {"utilization": .5, "resetsAt": self.now + 3600}, "seven_day": {"utilization": 1.0, "resetsAt": self.now + 86400}, "odd": {"utilization": "x"}}}}
+        self.assertFalse(self.store.rate_event(x, A, "someone"))
+        self.assertFalse(self.store.rate_event(x | {"session_id": B}, A, q.id))
+        self.assertTrue(self.store.rate_event(x, A, q.id))
+        self.assertEqual(self.store.meta("usage")["windows"]["seven_day"]["used"], 100)
+        self.limit(owner=q.id, text="API Error: Rate limit reached")
+        self.assertEqual(self.d()["incident"]["reset_at"], self.now + 86400)
+
+
+class WrapUp(Base):
+    def test_note_once_per_window_and_resume_after_reset(self):
+        self.enroll(mode="managed")
+        self.hook("UserPromptSubmit", prompt="go")
+        self.reading(five=89)
+        self.assertFalse((self.store.home / "notice").exists())
+        self.reading(five=91, five_reset=1800)
+        self.assertTrue((self.store.home / "notice").exists())
+        note = self.hook("PostToolBatch")
+        self.assertIn("91%", note)
+        self.assertIn("5-hour", note)
+        self.assertIsNone(self.hook("PostToolBatch"))
+        self.reading(five=93, five_reset=1800)
+        self.assertIsNone(self.hook("PostToolBatch"))
+        reset = self.now + 1800
+        self.stop(text="Checkpoint: parser done, next step is the tests.")
+        inc = self.d()["incident"]
+        self.assertEqual((inc["cause"], self.d()["phase"], inc["reset_at"]), ("wrapup", "quota", reset))
+        self.hook("SessionEnd", reason="other")
+        self.reading(five=92, five_reset=1800)
+        self.assertEqual(self.why("resume"), "grace")
+        self.now = reset + w.GRACE
+        self.reading(five=0)
+        self.assertEqual(self.why("resume"), "ready")
+        self.assertFalse((self.store.home / "notice").exists())
+
+    def test_weekly_note_and_finished_goals(self):
+        self.enroll(mode="managed")
+        self.reading(five=99, week=96)
+        self.assertEqual(self.store.meta("wrap")["window"], "seven_day")
+        self.assertIn("weekly", self.hook("UserPromptSubmit", prompt="go"))
+        self.stop(goal())
+        self.assertIsNone(self.d()["incident"])
+
+    def test_switches(self):
+        self.enroll(wrapup=False, announce=False)
+        self.reading(five=95)
+        self.assertIsNone(self.hook("PostToolBatch"))
+        self.store.limits(wrap_five_hour=100)
+        self.reading(five=95)
+        self.assertIsNone(self.store.meta("wrap"))
+
+
+class Runs(Base):
+    def ready(self, s=A, **options):
+        self.enroll(s, mode="managed", **options)
+        self.limit(s)
+        self.hook("SessionEnd", s, reason="other")
+        self.now = self.d(s)["incident"]["reset_at"] + w.GRACE
+        self.reading()
+
+    def test_claim_is_exclusive_and_begin_checks_again(self):
+        self.ready()
+        q, why = self.store.claim(A, "resume")
+        self.assertEqual((why, q.how), (None, "resume"))
+        self.assertEqual(self.store.claim(A, "resume")[1]["code"], "claimed")
+        self.hook("UserPromptSubmit", prompt="I am back")
+        self.assertIsNone(self.store.begin(q))
+        with self.store.tx(False) as c: self.assertEqual(c.execute("select count(*) from actions").fetchone()[0], 0)
+
+    def test_foreign_activity_during_our_run(self):
+        self.ready()
+        q, _ = self.store.claim(A, "resume")
+        self.store.begin(q)
+        self.hook("UserPromptSubmit", owner=q.id, prompt="resume text")
+        self.assertFalse(self.d()["conflict"])
+        self.hook("UserPromptSubmit", prompt="typed elsewhere")
+        self.assertTrue(self.d()["conflict"])
+        self.stop(goal(), owner=q.id)
+        self.now += 601
+        self.assertEqual(self.why(), "conflict")
+        self.store.release(A, q.id, success=True)
+        self.assertEqual((self.d()["host"], self.d()["conflict"]), ("open", False))
+
+    def test_completion_counts_only_after_a_successful_exit(self):
+        for ok, want in ((True, True), (False, False)):
+            s = A if ok else B
+            self.ready(s)
+            q, _ = self.store.claim(s, "resume")
+            self.store.begin(q)
+            self.stop(goal(), s=s, owner=q.id)
+            self.now += 601
+            self.assertEqual(self.why(s=s), "result")
+            self.store.release(s, q.id, success=ok)
+            self.store.finish(q, "recovered", {})
+            self.assertEqual(self.g(s=s)["completed"], want)
+            self.assertEqual(self.why(s=s), "ready" if ok else "marker")
+            self.now += 6 * 3600
+
+    def test_copy_takes_the_goals_and_can_be_undone(self):
+        self.enroll(mode="managed", when_open="fork")
+        self.limit()
+        self.now = self.d()["incident"]["reset_at"] + w.NATIVE_FIRST
+        self.reading()
+        live = {A: {"status": "idle"}}
+        q, why = self.store.claim(A, "resume", agents=live)
+        self.assertEqual((why, q.how), (None, "fork"))
+        child = self.store.begin(q, live)
+        self.assertNotEqual(child, A)
+        self.assertEqual((self.d(child)["parent"], self.d(child)["lease"], self.g(s=child)["monitor"]), (A, q.id, True))
+        self.assertEqual((self.d()["child"], self.g()["enabled"], self.why()), (child, False, "disabled"))
+        self.assertIn(child, self.hook("UserPromptSubmit", prompt="hello again"))
+        self.store.undo(q, child)
+        self.assertEqual((self.g()["enabled"], self.g()["monitor"], self.d()["child"]), (True, True, None))
+        self.assertIsNotNone(self.d()["incident"])
+        with self.problem("untracked"): self.store.get(child)
+
+    def test_undo_same_session(self):
+        self.ready()
+        q, _ = self.store.claim(A, "resume")
+        self.store.undo(q, self.store.begin(q))
+        self.assertEqual((self.d()["lease"], self.d()["phase"], self.why("resume")), (None, "quota", "claimed"))
+
+    def test_reaping(self):
+        self.ready()
+        q, _ = self.store.claim(A, "resume")
+        self.store.begin(q)
+        gone = subprocess.Popen([sys.executable, "-c", ""])
+        gone.wait()
+        self.store.update(A, "test", lambda d, t: d.update(pids=[gone.pid]))
+        with self.store.tx() as c: c.execute("update actions set body=json_set(body,'$.pid',?)", (gone.pid,))
+        self.store.reap({A: {"status": "busy", "name": "Parser"}})
+        self.assertEqual((self.d()["lease"], self.d()["title"]), (q.id, "Parser"))      # the official list still shows it
+        self.now += 61
+        self.store.reap({})
+        self.assertIsNone(self.d()["lease"])
+        with self.store.tx(False) as c: self.assertEqual(c.execute("select status from actions").fetchone()[0], "uncertain")
+
+    def test_closed_terminal_keeps_a_validated_completion(self):
+        self.enroll(mode="managed")
+        token = self.store.lease(A)
+        self.stop(goal(), owner=token)
+        gone = subprocess.Popen([sys.executable, "-c", ""])
+        gone.wait()
+        self.store.update(A, "test", lambda d, t: d.update(pids=[gone.pid]))
+        self.store.reap({})
+        self.assertEqual((self.d()["lease"], self.d()["phase"], self.g()["completed"]), (None, "closed", True))
+        self.now += 601
+        self.assertEqual(self.why(), "ready")
+
+    def test_names(self):
+        self.enroll()
+        self.hook("SessionStart", source="startup", session_title="Parser")
+        self.assertEqual(self.d()["title"], "Parser")
+        self.store.reap({A: {"name": "session-7"}})
+        self.assertEqual(self.d()["title"], "session-7")
+        self.store.configure(A, title="我的名字")          # a name the user chose stays
+        self.hook("UserPromptSubmit", prompt="x", session_title="Parser")
+        self.store.reap({A: {"name": "session-8"}})
+        self.assertEqual(self.d()["title"], "我的名字")
+        self.store.configure(A, title=None)
+        self.store.reap({A: {"name": "session-8"}})
+        self.assertEqual(self.d()["title"], "session-8")
+
+    def test_closing_seen_in_the_official_list(self):
+        self.enroll(rules={"require_close": True})
+        self.stop(goal())
+        self.store.reap({A: {"status": "idle", "name": None}})
+        self.now += 601
+        self.assertEqual(self.why(agents={A: {"status": "idle"}}), "close")
+        self.store.reap(None)
+        self.store.reap({})
+        self.assertEqual(self.d()["host"], "open")
+        self.now += 21
+        self.store.reap({})
+        self.assertEqual(self.why(agents={}), "ready")
+
+    def test_managed_lease(self):
+        self.enroll()
+        with self.problem("not-managed"): self.store.lease(A)
+        self.store.configure(A, mode="managed")
+        token = self.store.lease(A)
+        with self.problem("owner"): self.store.lease(A)
+        with self.problem("owner"): self.store.release(A, "other")
+        with self.problem("owner"): self.store.forget(A)
+        self.store.release(A, token, known=False)
+        self.assertEqual(self.d()["lease"], token)
+
+    def test_stop_request(self):
+        self.ready()
+        q, _ = self.store.claim(A, "resume")
+        with self.problem("not-running"): self.store.stop(q.id)
+        self.store.begin(q)
+        self.assertFalse(self.store.stopping(q.id))
+        self.store.stop(q.id)
+        self.assertTrue(self.store.stopping(q.id))
+
+    def test_runner_lease_and_notifications(self):
+        self.assertTrue(self.store.runner("one")[0])
+        self.assertFalse(self.store.runner("two")[0])
+        self.now += 101
+        self.assertTrue(self.store.runner("two")[0])
+        self.store.leave("one")
+        self.assertFalse(self.store.runner("one")[0])
+        self.assertEqual([self.store.ack("incident"), self.store.ack("incident")], [True, False])
+
+
+class Reviews(Base):
+    def claim(self, name="toy"):
+        q, why = self.store.claim(A, "review", name)
+        self.assertIsNone(why)
+        self.assertEqual(self.store.begin(q), A)
+        return q
+
+    def finished(self, **kw):
+        self.enroll(**kw)
+        self.stop(goal())
+        self.now += 601
+
+    def test_complete_ends_the_goal(self):
+        self.finished()
+        q = self.claim()
+        self.assertEqual(self.store.claim(A, "review", "toy")[1]["code"], "claimed")
+        self.store.finish(q, "reviewed", {}, "complete")
+        self.assertEqual((self.why(), self.g()["monitor"]), ("finished", False))
+        self.hook("UserPromptSubmit", prompt="more")
+        self.assertEqual(self.why(), "finished")
+
+    def test_rework_needs_new_evidence(self):
+        self.finished()
+        self.store.finish(self.claim(), "reviewed", {}, "rework")
+        self.assertEqual(self.why(), "same")
+        self.hook("UserPromptSubmit", prompt="fix it")
+        self.stop(goal())
+        self.now += 601
+        self.assertEqual(self.why(), "same")
+        (self.root / "proof.txt").write_text("rows=1\nfixed\n")
+        self.stop(goal())
+        self.now += 601
+        self.store.finish(self.claim(), "reviewed", {}, "rework")
+        (self.root / "proof.txt").write_text("rows=1\nfixed again\n")
+        self.stop(goal())
+        self.now += 601
+        self.store.finish(self.claim(), "reviewed", {}, "rework")
+        (self.root / "proof.txt").write_text("rows=1\nand again\n")
+        self.stop(goal())
+        self.now += 601
+        self.assertEqual(self.why(), "attempts")
+        self.store.retry(A, "toy")
+        self.assertEqual(self.why(), "ready")
+
+    def test_passing_failures_are_tried_again_later(self):
+        self.finished()
+        for wait in (300, 900):
+            self.store.finish(self.claim(), "failed", {}, again=300)
+            self.assertEqual(self.why(), "again")
+            self.now += wait
+        self.store.finish(self.claim(), "failed", {}, again=300)
+        self.assertEqual(self.why(), "claimed")
+        self.store.retry(A, "toy")
+        self.assertEqual(self.why(), "ready")
+
+    def test_shared_brakes(self):
+        names = ["a", "b", "c", "d"]
+        self.enroll(goals=[goal(n) for n in names])
+        self.stop(*map(goal, names))
+        self.now += 601
+        first = self.claim("a")
+        self.claim("b")
+        self.assertEqual(self.why(goal="c"), "running")
+        self.store.finish(first, "reviewed", {}, "wait")
+        self.assertEqual(self.why(goal="c"), "ready")
+        self.store.limits(review_per_day=2)
+        self.assertEqual(self.why(goal="c"), "budget")
+        self.store.limits(review_per_day=24)
+        self.store.put("codex_cooldown", {"until": self.now + 60})
+        self.assertEqual(self.why(goal="c"), "cooldown")
+
+    def test_later_state_change_does_not_touch_a_frozen_review(self):
+        self.finished()
+        q = self.claim()
+        self.hook("UserPromptSubmit", prompt="one more thing")
+        self.store.finish(q, "reviewed", {}, "complete")
+        self.assertIsNotNone(self.g()["finished"])
+
+
+class Storage(Base):
+    OLD = """create table sessions (sid text primary key, version integer not null, body text not null);
+             create table actions (id text primary key, sid text, action text, bucket text, status text, ts real, body text, unique(sid,action,bucket));
+             create table events (n integer primary key, sid text, ts real, event text, detail text);
+             create table picks (code text, sid text, cwd text, ts real, primary key(code,sid,cwd));"""
+
+    def test_upgrade_from_04(self):
+        home = self.tmp / "old"
+        home.mkdir()
+        body = dict(root=str(self.root), goal=goal() | {"review_files": []}, mode="managed", review="cli", idle=60, deadline=T0 + 9999, claude_model="haiku", pending_result=False,
+                    goal_file="goal.json", last=T0, phase="quota", external=True, jobs={}, quota_signals={}, completed_once=True, last_recovery=None, gui_thread=None, host="closed",
+                    lease=None, conflict=False, require_close=True, enabled=True, incident=dict(id="i" * 32, seen=T0, native=None, native_seen=False, reset_observed=None,
+                    reset_at=T0 + 60, kind="five_hour", manual_attempt=False, progress=False), candidate=dict(response="ok", hashes={"proof.txt": "0"}, summary="s", since=T0, id="c" * 32))
+        c = sqlite3.connect(home / "watch.db")
+        c.executescript(self.OLD)
+        c.execute("insert into sessions values(?,?,?)", (A, 4, json.dumps(body)))
+        c.execute("insert into actions values(?,?,?,?,?,?,?)", ("a" * 32, A, "review", "final", "reviewed", T0, "{}"))
+        c.commit()
+        c.close()
+        ready = threading.Barrier(4)
+        def opened():
+            ready.wait()
+            w.Store(home, lambda: self.now)
+        threads = [threading.Thread(target=opened) for _ in range(4)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        st = w.Store(home, lambda: self.now)
+        d = st.get(A)[1]
+        g = d["goals"]["toy"]
+        self.assertEqual((d["model"], d["phase"], d["incident"]["cause"], d["announce"]), ("haiku", "quota", "limit", False))
+        self.assertEqual((g["completed"], g["require_close"], g["reviewed"]["status"], g["candidate"]["response"], g["monitor"]), (True, True, "reviewed", "ok", False))
+        self.assertTrue((home / "watch.db.v0.bak").exists())
+        self.assertEqual(st.review_gate(d, g, A, T0 + 100)["code"], "same")
+        with sqlite3.connect(home / "watch.db.v0.bak") as old: self.assertIn("completed_once", old.execute("select body from sessions").fetchone()[0])
+
+    def test_newer_state_is_refused(self):
+        with sqlite3.connect(self.store.db) as c: c.execute("pragma user_version=99")
+        with self.problem("newer-state"): w.Store(self.store.home)
+
+    def test_private_files(self):
+        self.assertEqual(self.store.db.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.store.home.stat().st_mode & 0o777, 0o700)
+
+    def test_parallel_hooks_and_claims(self):
+        self.enroll()
+        self.stop(goal())
+        code = ("import sys,json; sys.path.insert(0,%r); import watch_core as w\n"
+                "st=w.Store(%r, lambda: %r)\n"
+                "for i in range(5): st.hook({'hook_event_name':'SessionStart','session_id':%r,'cwd':'/x','source':'resume'})\n"
+                "q,why=st.claim(%r,'review','toy'); print('won' if q else why['code'])") % (str(HERE), str(self.store.home), self.now + 700, A, A)
+        kids = [subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(12)]
+        out = [k.communicate(timeout=60) for k in kids]
+        self.assertEqual([e for _, e in out if e], [])
+        self.assertLessEqual(sum(o.strip() == "won" for o, _ in out), 1)
+        self.assertEqual(sum(x["event"] == "SessionStart" for x in self.store.history(A)), 60)
+
+    def test_error_log_is_bounded_and_silent_about_content(self):
+        for _ in range(900): w.log_hook_error(self.store.home, ValueError("private words"), "Stop")
+        log = self.store.home / "hook-errors.log"
+        self.assertLess(log.stat().st_size, 70_000)
+        self.assertNotIn("private", log.read_text())
+
+
+if __name__ == "__main__": unittest.main()

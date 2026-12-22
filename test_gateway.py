@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit, parse_qs
 import judge_gateway as g
-import watch
+import watch_run, watch_setup
 
 AN={"stop_reason":"end_turn","content":[{"type":"text","text":"COMPLETE"}]}
 OA={"choices":[{"finish_reason":"stop","message":{"content":"COMPLETE"}}]}
@@ -137,8 +137,8 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(wire.requests,[])
         with patch.dict(os.environ,{"WATCH_HAIKU_API_KEY":"x","WATCH_GATEWAY_API_KEY":"y",
                                     "WATCH_OPENAI_API_KEY":"z","WATCH_JUDGE_TEAM":"q"}):
-            self.assertTrue(g.KEYS.isdisjoint(watch.env_for_client()))
-            self.assertNotIn("WATCH_JUDGE_TEAM",watch.env_for_client())
+            self.assertTrue(g.KEYS.isdisjoint(watch_run.env_for_client()))
+            self.assertNotIn("WATCH_JUDGE_TEAM",watch_run.env_for_client())
 
     def test_auth_override_and_invalid_keys(self):
         cfg=g.configure("m",base="https://g.invalid",auth="bearer")
@@ -270,7 +270,7 @@ class LocalGatewayTests(unittest.TestCase):
     def test_cli_both_protocols_with_actual_loopback_http(self):
         with local(self) as (base,seen):
             for provider in ("anthropic","openai"):
-                p=subprocess.run([sys.executable,str(watch.TOOL),"judge-check","--judge-model","toy",
+                p=subprocess.run([sys.executable,str(watch_setup.TOOL),"judge-check","--judge-model","toy",
                                   "--judge-provider",provider,"--judge-base-url",base,
                                   "--judge-auth","none","--allow-loopback-http"],
                                  text=True,capture_output=True,timeout=10,check=True)
@@ -279,7 +279,7 @@ class LocalGatewayTests(unittest.TestCase):
 
     def test_loopback_custom_header_and_query_secret_over_real_http(self):
         with local(self) as (base,seen):
-            p=subprocess.run([sys.executable,str(watch.TOOL),"judge-check","--judge-model","toy",
+            p=subprocess.run([sys.executable,str(watch_setup.TOOL),"judge-check","--judge-model","toy",
                               "--judge-provider","openai","--judge-url",base+"/tenant/chat",
                               "--judge-auth","header","--judge-auth-header","X-Gateway",
                               "--judge-auth-prefix","Token ","--judge-query-env","sig=WATCH_JUDGE_SIG",

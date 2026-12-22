@@ -1,0 +1,1419 @@
+"""Storage, evidence rules and the session/goal state machine. Standard library only.
+
+Every Claude Code hook call imports this module, so nothing slow belongs at the top.
+"""
+from __future__ import annotations
+import contextlib, errno, hashlib, json, os, pathlib, re, sqlite3, stat, time, uuid
+from collections import namedtuple
+
+NAME = "Resume Then Review"
+VERSION = "0.5.0"
+SCHEMA = 2
+P = pathlib.Path
+
+EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "StopFailure", "SessionEnd", "Interrupt",
+          "Notification", "PostToolBatch")
+TOOL_EVENTS = ("PreToolUse", "PostToolUse")          # hooks written by 0.4 still send these
+QUOTA = ("quota_auto_resume_fired", "quota_auto_resume_stale", "quota_auto_resume_disabled")
+MODES = ("observe", "managed")
+WHEN_OPEN = ("notify", "fork")
+PERMISSIONS = ("readonly", "edit", "project")
+REVIEWS = ("cli", "gui", "gui-queue", "dot")
+LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z")
+MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@\[\]-]{0,127}\Z")
+MARK = "WATCH_COMPLETE"
+PICK = re.compile(r"^\s*WATCH_PICK ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\s*$", re.M)
+
+MAX_IN, MAX_FILE, MAX_BUNDLE, MAX_FINAL = 16_000_000, 1_000_000, 5_000_000, 100_000
+MAX_HOURS = 14 * 24                  # long enough to outlast a weekly reset
+GRACE = 180                          # wait this long after an official reset time
+NATIVE_FIRST = 600                   # let Claude Code's own auto-continue go first in an open session
+CLOCK_SLACK = 5
+RUNNER_TTL = 100                     # a window that stopped looking loses the right to start steps after this
+TRY_AGAIN = 900                      # pause after a step that could not start at all
+WINDOWS = ("five_hour", "seven_day")
+
+LIMITS = {"resume_per_session": 3,   # same number of automatic continuations as Claude Code itself
+          "resume_per_day": 4, "resume_gap_minutes": 10, "wait_hours": 6,
+          "review_per_day": 24, "review_parallel": 2, "review_attempts": 3,
+          "wrap_five_hour": 90, "wrap_seven_day": 95, "usage_per_day": 60, "broad_read": 0, "paid_usage": 0}
+LIMIT_RANGE = {"resume_per_session": (0, 10), "resume_per_day": (0, 24), "resume_gap_minutes": (1, 240),
+               "wait_hours": (0, 24), "review_per_day": (0, 200), "review_parallel": (1, 6),
+               "review_attempts": (1, 10), "wrap_five_hour": (50, 100), "wrap_seven_day": (50, 100),
+               "usage_per_day": (0, 200), "broad_read": (0, 1), "paid_usage": (0, 1)}
+
+
+class Problem(ValueError):
+    """A refusal the user can act on. `code` is stable; the extension translates it."""
+    def __init__(self, code, text, **detail):
+        super().__init__(text)
+        self.code, self.detail = code, detail
+
+
+# ---------------------------------------------------------------- small helpers
+
+def utc(seconds):
+    import datetime as dt
+    return dt.datetime.fromtimestamp(seconds, dt.timezone.utc).isoformat()
+
+
+def timestamp(text):
+    import datetime as dt
+    try: d = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (ValueError, AttributeError): raise Problem("bad-time", "use an ISO time such as 2026-12-31T09:00:00+08:00") from None
+    if d.tzinfo is None: raise Problem("bad-time", "timestamp requires timezone")
+    return d.timestamp()
+
+
+def sid(value):
+    try:
+        if isinstance(value, str) and str(uuid.UUID(value)) == value: return value
+    except ValueError: pass
+    raise Problem("bad-session", "use exact lowercase session UUID")
+
+
+def j(value): return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+def h(data): return hashlib.sha256(data).hexdigest()
+def new_id(): return uuid.uuid4().hex
+
+
+def private(folder):
+    """A folder only this user may enter, with any missing folders above it. `mkdir(parents=True)` would leave those open."""
+    missing = [p for p in (folder, *folder.parents) if not p.exists()]
+    for p in reversed(missing): p.mkdir(mode=0o700, exist_ok=True)
+    return folder
+
+
+def atomic(path, text):
+    tmp = path.with_name(path.name + "." + new_id() + ".tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f: f.write(text)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists(): tmp.unlink()
+
+
+def alive(pid):
+    """False only when the process is certainly gone."""
+    if not isinstance(pid, int) or pid <= 0: return False
+    if os.name == "nt": return True      # signal 0 is CTRL_C there, not a probe
+    try: os.kill(pid, 0)
+    except ProcessLookupError: return False
+    except OSError: return True
+    return True
+
+
+def log_hook_error(home, ex, event=None):
+    """Hooks must stay silent towards Claude, so failures go to a small local log that `doctor` reads."""
+    path = P(home).expanduser() / "hook-errors.log"
+    private(path.parent)
+    line = j({"ts": time.time(), "event": event if event in EVENTS + TOOL_EVENTS else None,
+              "error": type(ex).__name__}) + "\n"
+    with contextlib.suppress(FileNotFoundError):
+        if path.stat().st_size > 64_000: path.write_text(path.read_text()[-16_000:].partition("\n")[2])
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f: f.write(line)
+
+
+# ---------------------------------------------------------------- goals and evidence
+
+SENSITIVE = re.compile(r"(?i)(^\.|\.(pem|key|p12|pfx|kdbx|keychain|keychain-db)$|credential|secret|passwo?r?d|cookie"
+                       r"|transcript|(^|[^a-z])tokens?([^a-z]|$)|^id_(rsa|dsa|ecdsa|ed25519)(\.|$))")
+CREDENTIAL = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\bsk-(?:ant-|proj-)[A-Za-z0-9_-]{20,}|\bsk-[A-Za-z0-9]{40,}"
+                        r"|\bgh[pousr]_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{40,}|\bAKIA[0-9A-Z]{16}\b"
+                        r"|\bxox[abprs]-[A-Za-z0-9-]{20,}|\bAIza[0-9A-Za-z_-]{35}\b")
+TEXT_TESTS = ("exact_line", "contains", "not_contains")
+DIR_FD = hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd
+
+
+def safe_parts(name):
+    if not isinstance(name, str) or not name or chr(92) in name or "\0" in name:
+        raise Problem("path-form", "use POSIX relative paths", file=str(name)[:200])
+    q = pathlib.PurePosixPath(name)
+    if not q.parts or q.is_absolute() or name != q.as_posix() or any(x in (".", "..") or ":" in x for x in q.parts):
+        raise Problem("path-form", "evidence must be a plain path inside the project", file=name[:200])
+    if any(SENSITIVE.search(x) for x in q.parts):
+        raise Problem("path-sensitive", "unsafe or sensitive evidence path", file=name[:200])
+    return q.parts
+
+
+def read_evidence(root, name, limit=MAX_FILE):
+    """Open every component without following links, so a swap after validation cannot redirect the read."""
+    parts = safe_parts(name)
+    try:
+        if DIR_FD:
+            folder = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+            fd = os.open(root, folder)
+            try:
+                for i, part in enumerate(parts):
+                    last = i == len(parts) - 1
+                    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK if last else folder
+                    child = os.open(part, flags | os.O_NOFOLLOW, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+                if not stat.S_ISREG(os.fstat(fd).st_mode): raise Problem("file-kind", "not a regular evidence file", file=name)
+                chunks, size = [], 0
+                while size <= limit and (part := os.read(fd, min(262_144, limit + 1 - size))):
+                    chunks.append(part)
+                    size += len(part)
+                data = b"".join(chunks)
+            finally: os.close(fd)
+        else:
+            cur = P(root)
+            for part in parts:
+                cur = cur / part
+                if cur.is_symlink(): raise Problem("file-kind", "symlink evidence not permitted", file=name)
+            if not cur.is_file(): raise FileNotFoundError(name)
+            with cur.open("rb") as f: data = f.read(limit + 1)
+    except (FileNotFoundError, NotADirectoryError): raise Problem("file-missing", "evidence file is missing", file=name) from None
+    except OSError as ex:
+        if ex.errno == errno.ELOOP: raise Problem("file-kind", "symlink evidence not permitted", file=name) from None
+        raise Problem("file-unreadable", "evidence file cannot be read", file=name) from None
+    if len(data) > limit: raise Problem("file-large", "evidence file is larger than 1 MB", file=name)
+    return data
+
+
+def normalize_goal(spec):
+    """Accepts 0.4 goal files unchanged. A criterion may test text, only require a file, or be left to the reviewer."""
+    def bad(text, **k): return Problem("bad-goal", text, **k)
+    def words(value, most): return isinstance(value, str) and value.strip() and len(value) <= most
+    if not isinstance(spec, dict) or not {"id", "goal", "criteria"} <= set(spec) <= {"id", "title", "goal", "criteria", "review_files"}:
+        raise bad("goal needs id, goal and criteria; title and review_files are optional")
+    if not isinstance(spec["id"], str) or not LABEL.fullmatch(spec["id"]): raise bad("goal id: letters, digits, - and _ only", field="id")
+    if not words(spec["goal"], 8000): raise bad("goal text must have 1 to 8000 characters", field="goal")
+    if "title" in spec and not words(spec["title"], 120): raise bad("title must have 1 to 120 characters", field="title")
+    criteria = spec["criteria"]
+    if not isinstance(criteria, dict) or not 1 <= len(criteria) <= 25: raise bad("use 1 to 25 criteria", field="criteria")
+    for key, c in criteria.items():
+        if not LABEL.fullmatch(key) or not isinstance(c, dict) or not words(c.get("description"), 2000):
+            raise bad("each criterion needs an id and a description", field=key[:64])
+        extra = set(c) - {"description", "path"}
+        if extra and ("path" not in c or len(extra) != 1 or not extra <= set(TEXT_TESTS)):
+            raise bad("a criterion takes one of exact_line, contains or not_contains together with path", field=key)
+        for test in extra:
+            if not words(c[test], 2000): raise bad("criterion text must have 1 to 2000 characters", field=key)
+            if test == "exact_line" and c[test].splitlines() != [c[test]]: raise bad("exact_line must be one line", field=key)
+        if "path" in c: safe_parts(c["path"])
+    files = spec.get("review_files", [])
+    if not isinstance(files, list) or len(files) > 40: raise bad("use at most 40 review files", field="review_files")
+    for f in files: safe_parts(f)
+    clean = {"id": spec["id"], "goal": spec["goal"], "criteria": criteria, "review_files": list(dict.fromkeys(files))}
+    return clean | ({"title": spec["title"]} if "title" in spec else {})
+
+
+def load_goal(path):
+    path = P(path)
+    try:
+        if path.is_symlink() or not path.is_file(): raise Problem("goal-file", "goal file not found or not a plain file")
+        raw = path.read_bytes()
+        if len(raw) > 200_000: raise Problem("goal-file", "goal file is too large")
+        return normalize_goal(json.loads(raw))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError): raise Problem("goal-file", "goal file is not readable JSON") from None
+
+
+def wanted_files(spec):
+    return list(dict.fromkeys([c["path"] for c in spec["criteria"].values() if "path" in c] + spec["review_files"]))
+
+
+def inspect_goal(root, spec):
+    """Read the agreed files once and test every criterion: (files, problems by file, problem or None by criterion)."""
+    files, problems, checks, total = {}, {}, {}, 0
+    for name in wanted_files(spec):
+        try:
+            data = read_evidence(root, name)
+            total += len(data)
+            if total > MAX_BUNDLE: raise Problem("bundle-large", "evidence is larger than 5 MB in total", file=name)
+            files[name] = data
+        except Problem as ex: problems[name] = ex
+    for key, c in spec["criteria"].items():
+        name, test = c.get("path"), next((t for t in TEXT_TESTS if t in c), None)
+        checks[key] = problems.get(name)
+        if name is None or checks[key]: continue
+        if test is None:
+            if not files[name]: checks[key] = Problem("criterion", "criterion file is empty", check=key, file=name)
+            continue
+        try: text = files[name].decode("utf-8-sig")
+        except UnicodeDecodeError:
+            checks[key] = Problem("file-text", "criterion file is not UTF-8 text", check=key, file=name)
+            continue
+        ok = (c[test] in text.splitlines()) if test == "exact_line" else (c[test] in text) == (test == "contains")
+        if not ok: checks[key] = Problem("criterion", "criterion evidence mismatch", check=key, file=name)
+    return files, problems, checks
+
+
+def collect(root, spec):
+    files, problems, checks = inspect_goal(root, spec)
+    for ex in (*checks.values(), *problems.values()):
+        if ex: raise ex
+    return files
+
+
+def fingerprint(files): return {name: h(data) for name, data in files.items()}
+
+
+def evidence_key(candidate):
+    """What makes two completion claims the same claim. Without files only the reply itself can differ."""
+    return h(j(candidate["hashes"] or {"reply": candidate["summary"]}).encode())
+
+
+def marker(spec): return MARK + " " + json.dumps({"goal": spec["id"], "checks": sorted(spec["criteria"])}, separators=(",", ":"))
+
+
+def parse_markers(text):
+    """Completion lines at the very end of a reply as {goal: checks}, plus whether an unreadable one was seen."""
+    found, broken = {}, False
+    for raw in reversed(text.splitlines()):
+        line = raw.strip().strip("`*_> ")
+        if not line: continue                       # blank line or a closing code fence
+        if not line.startswith(MARK): break
+        try:
+            m = json.loads(line[len(MARK):].lstrip(" :"))
+            if set(m) != {"goal", "checks"} or not isinstance(m["checks"], list): raise ValueError
+            found.setdefault(m["goal"], m["checks"])
+        except (ValueError, TypeError): broken = True
+    return found, broken
+
+
+def instructions(d, t):
+    """Context for Claude, phrased as facts: the hooks guide warns that commands read like prompt injection."""
+    goals = active_goals(d, t)
+    if not goals:
+        if d.get("child"):
+            return (f"The user's local tracker ({NAME}) continued this session's tracked goals in a copy of this conversation "
+                    f"after a usage limit reset: session {d['child']}. Files in this project may have changed since the last reply here.")
+        return None
+    rows = []
+    for spec in (g["spec"] for g in goals.values()):
+        checks = "; ".join(f"{k} = {c['description'][:160]}" for k, c in spec["criteria"].items())
+        rows.append(f"- {spec['id']}: {spec['goal'][:600]}\n  checks: {checks[:1500]}\n  finished line: {marker(spec)}")
+    body = "\n".join(rows)
+    if len(body) > 8000: body = "\n".join(f"- {g['spec']['id']}: {g['spec']['goal'][:120]}\n  finished line: {marker(g['spec'])}" for g in goals.values())
+    return (f"The user tracks goals of this session with a local tool ({NAME}). It reads the end of each final reply; "
+            f"when a goal's finished line is there, an independent reviewer later checks the agreed files read-only.\n\n"
+            f"Tracked goals:\n{body[:9000]}\n\n"
+            "A goal is finished only when all its checks hold, the files are saved, no background task or scheduled wake-up is "
+            "pending and nothing waits for the user. The finished line is recognised only at the very end of a reply, one line per "
+            "finished goal, unchanged. Replies about partial progress end without it.")
+
+
+# ---------------------------------------------------------------- usage-limit texts
+
+# The word before the "limit" nearest to "resets" names the window; a spend limit may precede it in the same line.
+LIMIT_TEXT = re.compile(r"(?:(\w[\w-]*) )?(?:usage )?limit(?:(?! limit\b)[^\n]){0,80}?\bresets?\s+(?:at\s+|on\s+)?([^\n·∙|]{2,60})", re.I)
+RESET_TEXT = re.compile(
+    r"^(?:(?P<dow>mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,?\s*"
+    r"|(?P<mon>jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?,?\s*(?:(?P<year>\d{4}),?\s*)?)?"
+    r"(?:at\s+)?(?:(?P<h>\d{1,2})(?::(?P<m>\d{2}))?\s*(?P<ap>[ap])\.?m\.?|(?P<h24>\d{1,2}):(?P<m24>\d{2}))?"
+    r"\s*(?:\((?P<tz>[A-Za-z0-9_+/-]+)\))?\s*\.?$", re.I)
+DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+
+def parse_reset(text, now):
+    """Official display such as '3:45pm', 'Mon 12:00am' or 'Dec 25 at 1am (Asia/Tokyo)' as epoch seconds, or None."""
+    import datetime as dt
+    m = RESET_TEXT.match(text.strip())
+    if not m or not (m["dow"] or m["mon"] or m["h"] or m["h24"]): return None
+    zone = None
+    if m["tz"]:
+        import zoneinfo
+        try: zone = zoneinfo.ZoneInfo(m["tz"])
+        except (zoneinfo.ZoneInfoNotFoundError, ValueError, OSError): return None
+    hour, minute = 0, int(m["m"] or m["m24"] or 0)
+    if m["h"]:
+        if not 1 <= int(m["h"]) <= 12: return None
+        hour = int(m["h"]) % 12 + (12 if m["ap"].lower() == "p" else 0)
+    elif m["h24"]: hour = int(m["h24"])
+    local = dt.datetime.fromtimestamp(now, zone)
+    def at(day, year=None):
+        naive = dt.datetime.combine(day, dt.time(hour, minute))
+        return (naive.replace(tzinfo=zone) if zone else naive).timestamp()
+    try:
+        if m["mon"]:
+            month, day = MONTHS.index(m["mon"].lower()) + 1, int(m["day"])
+            value = at(dt.date(int(m["year"] or local.year), month, day))
+            if not m["year"] and value < now - 86400: value = at(dt.date(local.year + 1, month, day))
+        elif m["dow"]:
+            ahead = (DAYS.index(m["dow"].lower()) - local.weekday()) % 7
+            value = at(local.date() + dt.timedelta(ahead))
+            if value < now - 60: value = at(local.date() + dt.timedelta(ahead + 7))
+        else:
+            value = at(local.date())
+            if value < now - 60: value = at(local.date() + dt.timedelta(1))
+    except ValueError: return None
+    return value if now - 3600 <= value <= now + 9 * 86400 else None
+
+
+def limit_message(text, now):
+    """The client's own limit notice as (window, reset epoch or None, short text); (None, None, None) if it is not one."""
+    m = LIMIT_TEXT.search(text) if isinstance(text, str) else None
+    if not m: return None, None, None
+    word = (m[1] or "").lower()
+    if word in ("spend", "budget", "time"): return None, None, None
+    kind = {"session": "five_hour", "5-hour": "five_hour", "hour": "five_hour", "weekly": "seven_day", "week": "seven_day",
+            "opus": "model:opus", "sonnet": "model:sonnet", "haiku": "model:haiku", "fable": "model:fable"}.get(word)
+    return kind, parse_reset(m[2], now), " ".join(m[0].split())[:120]
+
+
+# ---------------------------------------------------------------- state
+
+Claim = namedtuple("Claim", "id session goal action how version bucket context")
+
+GATES = {
+    "ready": "ready", "untracked": "session is not enrolled", "disabled": "disabled", "clock": "clock moved backward",
+    "deadline": "deadline reached", "conflict": "another client used this session during a managed run; no action",
+    "external": "external jobs unknown", "jobs": "external jobs still running",
+    "result": "waiting for successful Claude result and exit", "marker": "no validated final completion",
+    "suspended": "the session went on after the completion line; needs a new line or your confirmation",
+    "quota": "session is stopped by a usage limit", "close": "waiting for session close", "quiet": "quiet period incomplete",
+    "busy": "the session is working right now", "idle-unknown": "waiting for the official session list to confirm the session is idle",
+    "claimed": "already claimed; not retried", "again": "will try again after a passing failure", "same": "evidence unchanged since the last review", "attempts": "review attempts used up",
+    "finished": "goal already passed review", "observe": "observe-only session; never reopened",
+    "goals-done": "every tracked goal already reached a validated final stop", "owner": "waiting for managed owner to exit",
+    "no-incident": "no unresolved quota stop", "native": "native/manual start or progress already seen",
+    "native-off": "native waiting disabled; confirm a new reset time", "no-reset": "no trusted reset time or native reset signal",
+    "grace": "reset/grace period not reached", "native-first": "giving Claude Code's own auto-continue time to act",
+    "open": "session is still open; continue it there or close it", "resume-cap": "automatic continuations for this session used up",
+    "budget": "daily automatic limit reached", "spacing": "waiting between automatic runs", "running": "another automatic run is active",
+    "unconfirmed": "waiting for a usage reading after the reset", "changed": "state changed while preparing; checked again soon",
+    "cooldown": "usage limit still active", "used-up": "usage is still at the limit", "login": "client is not signed in",
+}
+
+
+def gate(code, until=None, **detail):
+    return {"code": code, "text": GATES[code], "until": until} | detail
+
+
+def active_goals(d, t=None):
+    return {k: g for k, g in d["goals"].items() if g["enabled"] and not g["finished"] and (t is None or t < g["deadline"])}
+
+
+def new_goal(spec, t, review="cli", idle=600, hours=168, require_close=False, gui_thread=None, file=None,
+             judge=False, monitor=False, allow_background=False):
+    if review not in REVIEWS: raise Problem("bad-rule", "unknown review method", field="review")
+    if type(idle) is not int or not 60 <= idle <= 86400: raise Problem("bad-rule", "quiet period must be 60 to 86400 seconds", field="idle")
+    if not isinstance(hours, (int, float)) or not 1 <= hours <= MAX_HOURS: raise Problem("bad-rule", "deadline must be 1 to 336 hours", field="hours")
+    if review == "gui-queue":
+        if not gui_thread: raise Problem("bad-rule", "gui-queue requires an explicitly identified read-only reviewer thread", field="gui_thread")
+        gui_thread = sid(gui_thread)
+    elif gui_thread: raise Problem("bad-rule", "gui thread is only for gui-queue", field="gui_thread")
+    return dict(spec=spec, file=file, review=review, gui_thread=gui_thread, idle=idle, require_close=bool(require_close),
+                created=t, deadline=t + hours * 3600, enabled=True, monitor=bool(monitor), judge=bool(judge),
+                allow_background=bool(allow_background), candidate=None, completed=False, finished=None, note=None,
+                reviewed=None, granted=0, allow_flagged=False)
+
+
+def new_session(root, t):
+    return dict(root=str(root), created=t, last=t, enabled=True, title=None, named=False, client=None, mode="observe", when_open="notify",
+                permissions="readonly", model=None, max_turns=30, external=False, announce=True, wrapup=True,
+                host="unknown", phase="enrolled", heard=None, agent=None, lease=None, pids=[], pending_result=False, conflict=False,
+                incident=None, signals={}, recovery=None, waiting=None, jobs={}, resumes=0, announced=None, wrap_notice=None,
+                blocked={}, parent=None, child=None, goals={})
+
+
+def set_options(d, options):
+    """Session-level choices shared by enrolment and later edits."""
+    checks = {"mode": lambda v: v in MODES, "when_open": lambda v: v in WHEN_OPEN, "permissions": lambda v: v in PERMISSIONS,
+              "model": lambda v: v is None or (isinstance(v, str) and MODEL.fullmatch(v)),
+              "max_turns": lambda v: type(v) is int and 1 <= v <= 200, "title": lambda v: v is None or (isinstance(v, str) and len(v) <= 200),
+              **{k: (lambda v: type(v) is bool) for k in ("external", "announce", "wrapup")}}
+    for key, value in options.items():
+        if key not in checks or not checks[key](value): raise Problem("bad-option", "invalid session option", field=key)
+        d[key] = value
+
+
+def new_incident(t, cause="limit", **known):
+    return dict(id=new_id(), seen=t, cause=cause, kind=None, reset_at=None, source=None, text=None, native=None, native_seen=False,
+                reset_observed=None, manual_attempt=False, progress=False, auto_blocked=False, confirmed=None) | known
+
+
+class Store:
+    def __init__(self, home, clock=time.time, timeout=10):
+        self.home = P(home).expanduser().resolve()
+        self.clock, self.timeout = clock, timeout
+        self.db = private(self.home) / "watch.db"
+        if not self.db.exists():
+            with contextlib.suppress(FileExistsError): os.close(os.open(self.db, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        self._migrate()
+
+    # ------------------------------------------------------------ storage
+
+    def _connect(self):
+        c = sqlite3.connect(self.db, timeout=self.timeout, isolation_level=None)
+        c.row_factory = sqlite3.Row
+        return c
+
+    @contextlib.contextmanager
+    def tx(self, write=True):
+        c = self._connect()
+        try:
+            c.execute("begin immediate" if write else "begin")
+            yield c
+            c.execute("commit")
+        except BaseException:
+            if c.in_transaction: c.rollback()
+            raise
+        finally: c.close()
+
+    def _migrate(self):
+        c = self._connect()
+        try:
+            found = c.execute("pragma user_version").fetchone()[0]
+            if found == SCHEMA: return
+            if found > SCHEMA: raise Problem("newer-state", "this state directory was written by a newer version")
+            c.execute("pragma journal_mode=wal")
+            if c.execute("select 1 from sqlite_master where name='sessions'").fetchone():
+                backup = self.home / f"watch.db.v{found}.bak"
+                if not backup.exists():
+                    os.close(os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+                    copy = sqlite3.connect(backup)
+                    try: c.backup(copy)
+                    finally: copy.close()
+            c.execute("begin immediate")
+            if c.execute("pragma user_version").fetchone()[0] != SCHEMA:
+                self._create(c)
+                c.execute(f"pragma user_version={SCHEMA}")
+            c.execute("commit")
+        finally:
+            if c.in_transaction: c.rollback()
+            c.close()
+
+    def _create(self, c):
+        for sql in ("sessions (sid text primary key, version integer not null, body text not null)",
+                    "actions (id text primary key, sid text, action text, bucket text, status text, ts real, body text, unique(sid,action,bucket))",
+                    "events (n integer primary key, sid text, ts real, event text, detail text)",
+                    "picks (code text, sid text, cwd text, ts real, primary key(code,sid,cwd))",
+                    "seen (sid text primary key, cwd text, title text, client text, first real, last real, event text)",
+                    "projects (root text primary key, name text, added real)",
+                    "library (root text, id text, ts real, body text, primary key(root,id))",
+                    "meta (key text primary key, value text)"):
+            c.execute("create table if not exists " + sql)
+        if "goal" not in {r["name"] for r in c.execute("pragma table_info(actions)")}:
+            c.execute("alter table actions add column goal text")
+        if "ack" not in {r["name"] for r in c.execute("pragma table_info(actions)")}:
+            c.execute("alter table actions add column ack integer not null default 0")
+        c.execute("create index if not exists events_sid on events(sid,n)")
+        for row in c.execute("select sid,body from sessions").fetchall():
+            old = json.loads(row["body"])
+            if "goals" in old: continue
+            c.execute("update sessions set body=? where sid=?", (j(self._convert(c, row["sid"], old)), row["sid"]))
+            c.execute("insert or ignore into projects values(?,?,?)", (old["root"], P(old["root"]).name, old["last"]))
+
+    @staticmethod
+    def _convert(c, s, old):
+        """0.4 kept exactly one goal in the session record."""
+        label = old["goal"]["id"]
+        d = new_session(old["root"], old["last"])
+        d.update({k: old[k] for k in ("mode", "external", "host", "lease", "conflict", "jobs", "enabled", "last")},
+                 model=old.get("claude_model"), pending_result=bool(old.get("pending_result")), announce=False, wrapup=False,
+                 phase="quota" if old["incident"] else {"complete_candidate": "idle", "idle_unfinished": "idle"}.get(old["phase"], old["phase"]))
+        if old["incident"]: d["incident"] = new_incident(old["incident"]["seen"]) | old["incident"]
+        g = new_goal(old["goal"] | {"review_files": old["goal"].get("review_files", [])}, old["last"], "cli", 600, 48)
+        g.update(review=old["review"], gui_thread=old.get("gui_thread"), idle=old["idle"], deadline=old["deadline"],
+                 require_close=old["require_close"], enabled=old["enabled"], completed=bool(old.get("completed_once")), file=old.get("goal_file"))
+        if old["candidate"]: g["candidate"] = old["candidate"] | {"suspended": False, "confirm_idle": False}
+        c.execute("update actions set goal=? where sid=? and action='review'", (label, s))
+        last = c.execute("select id,status,ts from actions where sid=? and action='review' order by ts desc", (s,)).fetchone()
+        if last:
+            g["reviewed"] = {"action": last["id"], "status": last["status"], "verdict": None, "ts": last["ts"],
+                             "key": evidence_key(g["candidate"]) if g["candidate"] else None}
+        d["goals"][label] = g
+        return d
+
+    def _get(self, c, s):
+        x = c.execute("select version,body from sessions where sid=?", (s,)).fetchone()
+        return (x["version"], json.loads(x["body"])) if x else (None, None)
+
+    def _save(self, c, s, v, d): c.execute("update sessions set version=?,body=? where sid=?", (v + 1, j(d), s))
+    def _event(self, c, s, name, t, detail): c.execute("insert into events(sid,ts,event,detail) values(?,?,?,?)", (s, t, name, j(detail)))
+
+    def _meta(self, c, key, default=None):
+        x = c.execute("select value from meta where key=?", (key,)).fetchone()
+        return json.loads(x["value"]) if x else default
+
+    def _put(self, c, key, value):
+        if value is None: c.execute("delete from meta where key=?", (key,))
+        else: c.execute("insert into meta values(?,?) on conflict(key) do update set value=excluded.value", (key, j(value)))
+
+    def meta(self, key, default=None):
+        with self.tx(False) as c: return self._meta(c, key, default)
+
+    def put(self, key, value):
+        with self.tx() as c: self._put(c, key, value)
+
+    def _limits(self, c): return LIMITS | (self._meta(c, "limits") or {})
+
+    def limits(self, **changes):
+        with self.tx(bool(changes)) as c:
+            if changes:
+                for key, value in changes.items():
+                    low, high = LIMIT_RANGE.get(key, (1, 0))
+                    if type(value) is not int or not low <= value <= high:
+                        raise Problem("bad-limit", f"{key} must be a whole number from {low} to {high}" if low <= high else f"unknown limit {key}", field=key)
+                self._put(c, "limits", (self._meta(c, "limits") or {}) | changes)
+            return self._limits(c)
+
+    def get(self, s):
+        with self.tx(False) as c: v, d = self._get(c, sid(s))
+        if d is None: raise Problem("untracked", "session is not enrolled")
+        return v, d
+
+    def update(self, s, kind, change):
+        s = sid(s)
+        with self.tx() as c:
+            v, d = self._get(c, s)
+            if d is None: raise Problem("untracked", "session is not enrolled")
+            t = self.clock()
+            value = change(d, t)
+            self._save(c, s, v, d)
+            self._event(c, s, kind, t, value or {})
+            return value
+
+    @staticmethod
+    def pick_goal(d, label):
+        if label is None and len(d["goals"]) == 1: label = next(iter(d["goals"]))
+        if label is None: raise Problem("which-goal", "this session has several goals; name one with --goal")
+        if label not in d["goals"]: raise Problem("no-goal", "this session has no goal with that id", goal=str(label)[:64])
+        return label, d["goals"][label]
+
+    # ------------------------------------------------------------ enrolment
+
+    def add_project(self, root, name=None):
+        root = P(root).expanduser().resolve()
+        if not root.is_dir(): raise Problem("no-folder", "project folder does not exist")
+        if name is not None and not (isinstance(name, str) and 1 <= len(name.strip()) <= 80): raise Problem("bad-option", "invalid project name", field="name")
+        with self.tx() as c:
+            c.execute("insert into projects values(?,?,?) on conflict(root) do update set name=coalesce(?,name)",
+                      (str(root), name or root.name, self.clock(), name))
+        return {"root": str(root)}
+
+    def drop_project(self, root):
+        with self.tx() as c:
+            for row in c.execute("select body from sessions").fetchall():
+                d = json.loads(row["body"])
+                if d["root"] == root and (d["lease"] or active_goals(d, self.clock())):
+                    raise Problem("project-busy", "stop or remove this project's tracked sessions first")
+            c.execute("delete from projects where root=?", (str(root),))
+        return {"root": str(root)}
+
+    def enroll(self, s, root, goals, rules=None, options=None, active=False):
+        """Track `goals` (specs) for a session; adding to a session that is already tracked keeps its state.
+        `active`: the session is working right now, so its goals are announced next to the next tool result."""
+        s, root = sid(s), P(root).expanduser().resolve()
+        if not root.is_dir(): raise Problem("no-folder", "project folder does not exist")
+        specs = [normalize_goal(g) for g in goals]
+        if not specs: raise Problem("no-goal", "choose at least one goal")
+        if len({g["id"] for g in specs}) != len(specs): raise Problem("goal-exists", "goal ids must be different")
+        t, options = self.clock(), dict(options or {})
+        with self.tx() as c:
+            v, d = self._get(c, s)
+            fresh = d is None
+            if fresh: v, d = 0, new_session(root, t)
+            elif d["root"] != str(root): raise Problem("other-project", "session is already tracked in another project folder", root=d["root"])
+            for n, spec in enumerate(specs):
+                old = d["goals"].get(spec["id"])
+                if old and old["enabled"] and not old["finished"] and t < old["deadline"]:
+                    raise Problem("goal-exists", "this goal is already tracked in the session", goal=spec["id"])
+                d["goals"][spec["id"]] = new_goal(spec, t, **(rules or {})) | {"created": t + n / 1000}      # keeps the given order
+            if len(active_goals(d, t)) > 20: raise Problem("too-many", "track at most 20 open goals in one session")
+            set_options(d, options)
+            if options.get("title"): d["named"] = True
+            d["enabled"] = True
+            seen = c.execute("select * from seen where sid=?", (s,)).fetchone()
+            if fresh and seen:
+                d.update(title=d["title"] or seen["title"], client=seen["client"], heard=seen["last"], host="ended" if seen["event"] == "SessionEnd" else "open")
+            if fresh: c.execute("insert into sessions values(?,?,?)", (s, 0, j(d)))
+            else: self._save(c, s, v, d)
+            c.execute("insert or ignore into projects values(?,?,?)", (str(root), root.name, t))
+            if d["announce"] and (active or d["phase"] == "active"): self._flag(c, list({*(self._meta(c, "notices") or []), s}))
+            self._event(c, s, "enroll", t, {"goals": [g["id"] for g in specs], "mode": d["mode"]})
+        return {"session": s, "goals": [g["id"] for g in specs], "mode": d["mode"]}
+
+    def configure(self, s, **options):
+        def change(d, t):
+            if options.get("mode") == "managed" and d["child"]: raise Problem("moved", "this session was continued in a copy; manage that one")
+            set_options(d, options)
+            if "title" in options: d["named"] = bool(options["title"])         # a name the user chose stays
+            return {k: v for k, v in options.items() if k != "title"}
+        return self.update(s, "options", change)
+
+    def rules(self, s, goal=None, **changes):
+        """Schedule and review method may change later. Goal text and criteria stay frozen."""
+        def change(d, t):
+            label, g = self.pick_goal(d, goal)
+            fresh = new_goal(g["spec"], t, **{k: g[k] for k in ("review", "gui_thread", "idle", "require_close", "allow_background", "judge")}
+                             | {"hours": 1} | changes)
+            for key in changes: g["deadline" if key == "hours" else key] = fresh["deadline" if key == "hours" else key]
+            return {"goal": label} | changes
+        return self.update(s, "rules", change)
+
+    def monitor(self, s, goal, on):
+        def change(d, t):
+            label, g = self.pick_goal(d, goal)
+            if on:
+                if not d["enabled"] or not g["enabled"]: raise Problem("disabled", "tracking of this goal is off")
+                if g["finished"]: raise Problem("finished", "goal already passed review")
+                if t >= g["deadline"]: raise Problem("deadline", "deadline reached; extend it first")
+                if not d["external"]: raise Problem("external", "confirm first that external jobs are absent or all registered")
+            g["monitor"] = bool(on)
+            return {"goal": label, "on": bool(on)}
+        return self.update(s, "monitor", change)
+
+    def pause_all(self):
+        """The one switch that stops every automatic step."""
+        count = 0
+        with self.tx() as c:
+            for row in c.execute("select sid,version,body from sessions").fetchall():
+                d = json.loads(row["body"])
+                on = [g for g in d["goals"].values() if g["monitor"]]
+                if not on: continue
+                for g in on: g["monitor"] = False
+                count += len(on)
+                self._save(c, row["sid"], row["version"], d)
+                self._event(c, row["sid"], "monitor", self.clock(), {"on": False, "all": True})
+        return {"paused": count}
+
+    def disable(self, s, goal=None):
+        def change(d, t):
+            for label, g in d["goals"].items():
+                if goal in (None, label): g.update(enabled=False, monitor=False)
+            if goal is not None and goal not in d["goals"]: raise Problem("no-goal", "this session has no goal with that id")
+            if not any(g["enabled"] for g in d["goals"].values()): d["enabled"] = False
+            return {"goal": goal}
+        return self.update(s, "disabled", change)
+
+    def forget(self, s):
+        """Remove a session's records. Returns the ids of its review packets so the caller can delete them too."""
+        s = sid(s)
+        with self.tx() as c:
+            _, d = self._get(c, s)
+            if d is None: raise Problem("untracked", "session is not enrolled")
+            if d["lease"]: raise Problem("owner", "a run of this tool still owns the session")
+            ids = [r["id"] for r in c.execute("select id from actions where sid=?", (s,))]
+            for table in ("sessions", "actions", "events"): c.execute(f"delete from {table} where sid=?", (s,))
+        return ids
+
+    # ------------------------------------------------------------ goal library
+
+    def goals(self, root=None):
+        with self.tx(False) as c:
+            rows = c.execute("select root,id,ts,body from library" + (" where root=?" if root else "") + " order by ts desc", (str(root),) if root else ()).fetchall()
+        return [{"root": r["root"], "ts": r["ts"], "spec": json.loads(r["body"])} for r in rows]
+
+    def save_goal(self, root, spec, replace=False):
+        root, spec = P(root).expanduser().resolve(), normalize_goal(spec)
+        with self.tx() as c:
+            if not replace and c.execute("select 1 from library where root=? and id=?", (str(root), spec["id"])).fetchone():
+                raise Problem("goal-exists", "the project already has a goal with this id", goal=spec["id"])
+            c.execute("insert or replace into library values(?,?,?,?)", (str(root), spec["id"], self.clock(), j(spec)))
+            c.execute("insert or ignore into projects values(?,?,?)", (str(root), root.name, self.clock()))
+        return spec
+
+    def delete_goal(self, root, label):
+        with self.tx() as c:
+            if not c.execute("delete from library where root=? and id=?", (str(root), label)).rowcount: raise Problem("no-goal", "no saved goal with that id")
+        return {"id": label}
+
+    # ------------------------------------------------------------ hooks
+
+    def hook(self, x, owner=None, client=None):
+        """Record one official hook event. Returns text for Claude's context, or None."""
+        if type(x) is not dict or x.get("hook_event_name") not in EVENTS + TOOL_EVENTS or x.get("agent_id"): return None
+        try: s = sid(x.get("session_id"))
+        except Problem: return None
+        e = x["hook_event_name"]
+        stops = self._evaluate(s, x) if e == "Stop" else {}
+        with self.tx() as c:
+            t = self.clock()
+            if e != "PostToolBatch": self._heard(c, s, x, t, client)
+            v, d = self._get(c, s)
+            if d is None or not d["enabled"]: return None
+            before = j(d)
+            detail, say = self._apply(c, s, d, x, e, t, owner, stops)
+            title = x.get("session_title")
+            if isinstance(title, str) and title and not d["named"]: d["title"] = title[:200]
+            if e != "PostToolBatch" or say: d.update(heard=t, client=client or d["client"])
+            if j(d) != before: self._save(c, s, v, d)
+            if detail is not None: self._event(c, s, e, t, detail)
+            return say
+
+    def _heard(self, c, s, x, t, client):
+        """Session ids, folder, custom title and event times only. Never prompts or replies."""
+        cwd, title = x.get("cwd"), x.get("session_title")
+        c.execute("""insert into seen values(?,?,?,?,?,?,?) on conflict(sid) do update set cwd=coalesce(excluded.cwd,cwd),
+                     title=coalesce(excluded.title,title), client=coalesce(excluded.client,client), last=excluded.last, event=excluded.event""",
+                  (s, cwd if isinstance(cwd, str) else None, title[:200] if isinstance(title, str) else None, client, t, t, x["hook_event_name"]))
+        if x["hook_event_name"] == "UserPromptSubmit" and isinstance(x.get("prompt"), str):
+            # The VS Code panel may put the open file or selection in front of the typed text.
+            for code in PICK.findall(x["prompt"])[:3]:
+                c.execute("insert or ignore into picks values(?,?,?,?)", (code, s, str(cwd), t))
+
+    def picked(self, code):
+        with self.tx(False) as c:
+            return [dict(r) for r in c.execute("select sid,cwd,ts from picks where code=? and ts>=? order by ts", (sid(code), self.clock() - 1800))]
+
+    def _evaluate(self, s, x):
+        """Read evidence before taking the write lock: large files must not hold up other sessions' hooks."""
+        with self.tx(False) as c: _, d = self._get(c, s)
+        if d is None or not d["enabled"]: return {}
+        text = x.get("last_assistant_message")
+        text = text if isinstance(text, str) else ""
+        found, broken = parse_markers(text)
+        return {label: self._evaluate_goal(label, g, d["root"], x, text, found, broken) for label, g in active_goals(d, self.clock()).items()}
+
+    @staticmethod
+    def _evaluate_goal(label, g, root, x, text, found, broken):
+        spec, out = g["spec"], {"spec": h(j(g["spec"]).encode()), "same": False, "note": None, "candidate": None}
+        files = None
+        if label in found or g["candidate"]:
+            try: files = collect(root, spec)
+            except Problem as ex: out["note"] = {"code": ex.code} | ex.detail
+            if files is not None and g["candidate"]: out["same"] = fingerprint(files) == g["candidate"]["hashes"]
+        if label not in found:
+            out["note"] = {"code": "marker-other" if found else "marker-broken" if broken else "marker-none"} if text.strip() else {"code": "no-reply"}
+            return out
+        want, got = set(spec["criteria"]), {str(i)[:64] for i in found[label]}
+        if want != got: out["note"] = {"code": "marker-checks", "missing": sorted(want - got), "extra": sorted(got - want)}
+        elif len(text.encode("utf-8")) > MAX_FINAL: out["note"] = {"code": "reply-large"}
+        elif not isinstance(x.get("background_tasks"), list) or not isinstance(x.get("session_crons"), list): out["note"] = {"code": "background-unknown"}
+        elif x["session_crons"]: out["note"] = {"code": "scheduled", "count": len(x["session_crons"])}
+        elif x["background_tasks"] and not g["allow_background"]: out["note"] = {"code": "background", "count": len(x["background_tasks"])}
+        elif files is not None:
+            out["note"] = None
+            out["candidate"] = {"response": text, "hashes": fingerprint(files), "summary": h(text.encode("utf-8")),
+                                "confirm_idle": x.get("stop_hook_active") is not False}
+        return out
+
+    def _apply(self, c, s, d, x, e, t, owner, stops):
+        """Change `d` for one event. Returns (event detail or None, context text or None)."""
+        detail, say, inc = {}, None, d["incident"]
+        owned = bool(d["lease"]) and owner == d["lease"]
+        if d["lease"] and not owned and e != "PostToolBatch":
+            d["conflict"] = True
+            detail["foreign"] = True
+
+        if e == "PostToolBatch":
+            say = self._say(c, s, d, t)
+            return ({"notice": True} if say else None), say
+
+        if e == "Notification":
+            kind = x.get("notification_type")
+            if kind not in QUOTA or not inc: return None, None
+            inc["native"] = kind
+            if kind == "quota_auto_resume_fired":
+                inc["native_seen"] = True
+                d.update(phase="active", recovery={"status": "native-attempt", "at": t})
+            elif kind == "quota_auto_resume_stale":
+                inc["reset_observed"] = t
+                d["recovery"] = {"status": "native-waiting", "at": t}
+            else:
+                # Claude Code gave up waiting, so its earlier reset time no longer counts as permission.
+                inc.update(auto_blocked=True, reset_at=None, reset_observed=None, kind=None)
+                d.update(signals={}, recovery={"status": "native-stopped", "at": t})
+            return {"type": kind}, None
+
+        if e == "SessionStart":
+            d["host"] = "open"
+            if d["phase"] in ("enrolled", "closed"): d["phase"] = "idle"
+            detail["source"] = str(x.get("source"))[:20]
+        elif e in ("UserPromptSubmit", *TOOL_EVENTS):
+            d.update(host="open", phase="active")
+            for g in d["goals"].values():
+                if g["candidate"]: g["candidate"]["suspended"] = True
+            if e == "UserPromptSubmit" and not owned: d["resumes"] = 0
+            if inc and e == "PostToolUse":
+                inc["progress"] = True
+                if inc["native_seen"]: d["recovery"] = {"status": "native-progress", "at": t}
+            elif inc and not inc["native_seen"]: inc["manual_attempt"] = True
+        elif e == "Interrupt":
+            d["phase"] = "interrupted"
+            if inc: inc["manual_attempt"] = True
+        elif e == "StopFailure": detail |= self._stop_failure(c, d, x, t)
+        elif e == "Stop": detail |= self._stop(c, d, stops, t)
+        elif e == "SessionEnd":
+            # /clear, /resume and closing the panel all end the session; a validated completion stays valid.
+            d["host"] = "ended"
+            if d["phase"] != "quota": d["phase"] = "closed"
+            detail["reason"] = str(x.get("reason"))[:40]
+
+        if e != "SessionEnd": d["last"] = t
+        if e == "UserPromptSubmit": say = self._say(c, s, d, t)
+        elif e == "SessionStart": say = self._say(c, s, d, t, again=x.get("source") != "resume", wrap=False)
+        return detail, say
+
+    def _say(self, c, s, d, t, again=False, wrap=True):
+        """Goals when they are new to this conversation (or were cleared from it), and the wrap-up note."""
+        parts = []
+        if d["announce"]:
+            text = instructions(d, t)
+            digest = h(text.encode()) if text else None
+            if text and (again or digest != d["announced"]): parts.append(text)
+            d["announced"] = digest
+        waiting = self._meta(c, "notices") or []
+        if s in waiting: self._flag(c, [x for x in waiting if x != s])
+        if wrap: parts.append(self._wrap_notice(c, d, t))
+        return "\n\n".join(x for x in parts if x) or None
+
+    def _stop_failure(self, c, d, x, t):
+        error = x.get("error") if isinstance(x.get("error"), str) else "unknown"
+        inc = d["incident"]
+        if error != "rate_limit":
+            d.update(phase="error", incident=None)
+            return {"error": error[:40]}
+        d["phase"] = "quota"
+        if inc is None or inc["cause"] == "wrapup" or inc["native_seen"] or inc["manual_attempt"] or inc["progress"]:
+            inc = d["incident"] = new_incident(t)       # the last thing known is a stop, whoever restarted it before
+        kind, at, text = limit_message(x.get("last_assistant_message"), t)
+        if text: inc["text"] = text
+        if at: self._set_reset(inc, kind, at, "message")
+        for window, signal in d["signals"].items():
+            if t - signal["seen"] <= 180 and signal["at"] >= t - 10: self._set_reset(inc, window, signal["at"], "stream")
+        if d["lease"]: self._put(c, "cooldown", {"until": (inc["reset_at"] or t + 3600) + GRACE, "why": "limited-again", "at": t})
+        self._stretch(d, t)
+        return {"error": error, "kind": inc["kind"], "reset": inc["reset_at"]}
+
+    def _stop(self, c, d, stops, t):
+        inc = d["incident"]
+        if inc and inc["native_seen"]: d["recovery"] = {"status": "native-progress", "at": t}
+        d.update(incident=None, signals={}, phase="idle", waiting=None)
+        accepted = [k for k, r in stops.items() if r["candidate"]]
+        notes = {}
+        for label, r in stops.items():
+            g = d["goals"].get(label)
+            if not g or h(j(g["spec"]).encode()) != r["spec"]: continue
+            kept = g["candidate"]
+            if r["candidate"]:
+                g["candidate"] = r["candidate"] | {"id": new_id(), "since": t, "suspended": False}
+                if not d["pending_result"]: g["completed"] = True
+            elif kept and kept["suspended"] and accepted and r["same"]:
+                kept.update(id=new_id(), since=t, suspended=False)      # this turn finished another tracked goal
+                r["note"] = None
+            g["note"] = r["note"] and r["note"] | {"at": t}
+            notes[label] = r["note"]["code"] if r["note"] else "accepted"
+        wrap = self._meta(c, "wrap")
+        pending = [g for g in active_goals(d, t).values() if not g["completed"]]
+        if wrap and d["wrap_notice"] == wrap["id"] and wrap["resets_at"] > t and pending and not accepted:
+            d.update(phase="quota", incident=new_incident(t, "wrapup", kind=wrap["window"], reset_at=wrap["resets_at"], source="usage"))
+            self._stretch(d, t)
+        return {"goals": notes}
+
+    @staticmethod
+    def _stretch(d, t):
+        """Waiting for a weekly reset must not run out the clock of the goals that wait for it."""
+        reset = (d["incident"] or {}).get("reset_at")
+        for g in active_goals(d, t).values():
+            if reset and g["deadline"] < reset + 86400: g["deadline"] = max(g["deadline"], min(reset + 86400, g["created"] + MAX_HOURS * 3600))
+
+    @staticmethod
+    def _set_reset(inc, kind, at, source):
+        if inc["reset_at"] is None or at > inc["reset_at"]: inc.update(kind=kind, reset_at=at, source=source, confirmed=None)
+
+    def _wrap_notice(self, c, d, t):
+        """Near a limit, ask once per window for a clean checkpoint. Never after the limit was hit."""
+        wrap = self._meta(c, "wrap")
+        if not wrap or not d["wrapup"] or wrap["resets_at"] <= t or d["wrap_notice"] == wrap["id"] or not active_goals(d, t): return None
+        if d["lease"] and wrap["resets_at"] - t <= self._limits(c)["wait_hours"] * 3600: return None    # that run waits in place
+        d["wrap_notice"] = wrap["id"]
+        import datetime as dt
+        window = {"five_hour": "5-hour", "seven_day": "weekly"}[wrap["window"]]
+        when = dt.datetime.fromtimestamp(wrap["resets_at"]).astimezone().strftime("%Y-%m-%d %H:%M %Z")
+        return (f"Usage note from the user's local tracker ({NAME}): this account's {window} usage window is at {wrap['used']}% and resets at {when}. "
+                "For this situation the user prefers a clean checkpoint over starting new large steps: the current step brought to a safe state, "
+                "files saved, and a short closing note with what is done, what remains and the exact next step. "
+                "The work continues from that note after the reset. A goal that is not finished ends without its finished line.")
+
+    # ------------------------------------------------------------ usage readings
+
+    def rate_event(self, x, s, owner):
+        """Structured limits from the stream of a Claude process this tool started itself."""
+        info = x.get("rate_limit_info")
+        if x.get("type") != "rate_limit_event" or x.get("session_id") != s or not isinstance(info, dict): return False
+        t, windows, spent = self.clock(), {}, {}
+        for name, w in (info.get("unifiedWindows") or {}).items() if isinstance(info.get("unifiedWindows"), dict) else ():
+            if name in WINDOWS and isinstance(w, dict) and type(w.get("utilization")) in (int, float) and self._sane(w.get("resetsAt"), t):
+                windows[name] = {"used": round(w["utilization"] * 100), "resets_at": w["resetsAt"]}
+                if w.get("status") == "rejected": spent[name] = {"at": w["resetsAt"], "seen": t}
+        kind, at, rejected = info.get("rateLimitType"), info.get("resetsAt"), info.get("status") == "rejected"
+        known = isinstance(kind, str) and (kind in WINDOWS or kind.startswith("seven_day_"))
+        with self.tx() as c:
+            v, d = self._get(c, s)
+            if not d or not owner or d["lease"] != owner: return False
+            if windows: self._reading(c, windows, "stream", t)
+            d["signals"].update(spent)                 # the plan is used up even if paid credits keep the client going
+            if not known or info.get("status") not in ("rejected", "allowed", "allowed_warning") or (rejected and not self._sane(at, t)):
+                if spent: self._save(c, s, v, d)
+                return bool(windows)
+            if rejected:
+                d["signals"][kind] = {"at": at, "seen": t}
+                if d["incident"] and not d["incident"]["progress"]: self._set_reset(d["incident"], kind, at, "stream")
+                self._event(c, s, "limit-signal", t, {"kind": kind, "reset": at})
+            elif kind not in spent: d["signals"].pop(kind, None)     # never shortens a wait that is already known
+            self._save(c, s, v, d)
+            return True
+
+    @staticmethod
+    def _sane(at, t): return type(at) in (int, float) and t - 10 <= at <= t + 9 * 86400
+
+    def _reading(self, c, windows, source, t):
+        old = self._meta(c, "usage") or {}
+        merged = {k: w for k, w in (old.get("windows") or {}).items() if (w["resets_at"] or 0) > t} | windows
+        self._put(c, "usage", old | {"at": t, "source": source, "windows": merged} | ({} if source == "stream" else self._tried(old, t) | {"failures": 0, "error": None}))
+        limits, wrap = self._limits(c), None
+        for name in WINDOWS:
+            w = merged.get(name)
+            if w and w["used"] >= limits["wrap_" + name] and (w["resets_at"] or 0) > t:
+                wrap = {"id": f"{name}:{int(w['resets_at']) // 600}", "window": name, "used": w["used"], "resets_at": w["resets_at"]}
+        self._put(c, "wrap", wrap)
+        self._flag(c)
+
+    @staticmethod
+    def _tried(old, t): return {"tried": t, "log": [x for x in old.get("log", ()) if x > t - 86400] + [t]}
+
+    def _flag(self, c, sessions=None):
+        """PostToolBatch hooks only start Python while this file exists, so ordinary tool calls cost one shell test."""
+        if sessions is not None: self._put(c, "notices", sessions or None)
+        flag = self.home / "notice"
+        if self._meta(c, "wrap") or self._meta(c, "notices"): flag.touch(mode=0o600)
+        else: flag.unlink(missing_ok=True)
+
+    def usage_reading(self, windows, source="usage"):
+        with self.tx() as c:
+            t = self.clock()
+            self._reading(c, windows, source, t)
+            for row in c.execute("select sid,version,body from sessions").fetchall():
+                d = json.loads(row["body"])
+                if self._confirm(d, windows, t): self._save(c, row["sid"], row["version"], d)
+            cool = self._meta(c, "cooldown")
+            if cool and not self._full(windows, t): self._put(c, "cooldown", None)
+
+    @staticmethod
+    def _full(windows, t, kind=None):
+        return {k: w for k, w in windows.items() if (k in WINDOWS or k == kind) and w["used"] >= 100 and (w["resets_at"] or 0) > t}
+
+    def _confirm(self, d, windows, t):
+        """Let a fresh reading settle an open limit: a later reset time, or the go-ahead."""
+        inc = d["incident"]
+        if not inc or inc["native_seen"] or inc["manual_attempt"] or inc["auto_blocked"]: return False
+        full = self._full(windows, t, inc["kind"])
+        if full:
+            kind = max(full, key=lambda k: full[k]["resets_at"])
+            inc.update(kind=kind, reset_at=full[kind]["resets_at"], source="usage", confirmed=None)
+            self._stretch(d, t)
+        elif inc["reset_at"] is None and not inc["reset_observed"]:
+            inc.update(kind=inc["kind"] or "transient", reset_at=t, source="usage", confirmed=t)    # no plan window is used up
+        elif t >= (inc["reset_at"] or inc["reset_observed"]): inc["confirmed"] = t
+        else: return False      # an early reading may be cached, so it never shortens a known wait
+        return True
+
+    def usage_failed(self, why):
+        with self.tx() as c:
+            old = {"at": None, "source": None, "windows": {}, "failures": 0} | (self._meta(c, "usage") or {})
+            self._put(c, "usage", old | self._tried(old, self.clock()) | {"failures": old["failures"] + 1, "error": why})
+
+    @staticmethod
+    def readable(usage):
+        """Whether waiting for a usage reading still makes sense; otherwise times and grace periods have to do."""
+        return usage.get("error") not in ("usage-model-call", "usage-format") and usage.get("failures", 0) < 3
+
+    # ------------------------------------------------------------ manual steps
+
+    def arm(self, s, kind, reset):
+        def change(d, t):
+            inc = d["incident"]
+            if not inc or inc["progress"] or inc["manual_attempt"] or inc["native_seen"]: raise Problem("no-incident", "no unresolved quota incident to arm")
+            if not t <= reset <= t + 9 * 86400 or reset < inc["seen"]: raise Problem("bad-time", "reset time must be future and after incident")
+            self._set_reset(inc, {"5h": "five_hour", "weekly": "seven_day"}.get(kind, kind), reset, "user")
+            inc["auto_blocked"] = False
+            self._stretch(d, t)
+            return {"reset": reset, "kind": kind, "incident": inc["id"]}
+        return self.update(s, "arm-reset-from-official-display", change)
+
+    def job(self, s, name, start):
+        if not isinstance(name, str) or not LABEL.fullmatch(name): raise Problem("bad-job", "invalid job name")
+        def change(d, t):
+            if start == (name in d["jobs"]): raise Problem("bad-job", "job already present" if start else "job was not started")
+            if start: d["jobs"][name] = t
+            else: d["jobs"].pop(name)
+            for g in d["goals"].values():
+                if g["candidate"]: g["candidate"]["suspended"] = True     # results of the job may change the conclusion
+            d["last"] = t
+            return {"job": name, "start": start}
+        return self.update(s, "job", change)
+
+    def confirm(self, s, goal=None):
+        """The user vouches that an earlier completion still stands after later activity."""
+        def change(d, t):
+            label, g = self.pick_goal(d, goal)
+            k = g["candidate"]
+            if not k: raise Problem("marker", "there is no completion to confirm")
+            if d["phase"] == "active" or d["incident"]: raise Problem("busy", "wait until the session is idle")
+            if fingerprint(collect(d["root"], g["spec"])) != k["hashes"]: raise Problem("changed", "evidence changed since that completion; ask Claude for a new finished line")
+            k.update(id=new_id(), since=t, suspended=False)
+            g["note"] = None
+            return {"goal": label}
+        return self.update(s, "confirmed", change)
+
+    def accept(self, s, goal=None):
+        """The user's own decision ends a goal, whatever a review said or whether there was one."""
+        def change(d, t):
+            label, g = self.pick_goal(d, goal)
+            if g["finished"]: raise Problem("finished", "goal is already finished")
+            g.update(finished=t, monitor=False)
+            return {"goal": label}
+        return self.update(s, "accepted", change)
+
+    def retry(self, s, goal=None, allow_flagged=False):
+        """One more review of the same frozen completion, on the user's word."""
+        def change(d, t):
+            label, g = self.pick_goal(d, goal)
+            k = g["candidate"]
+            if not g["enabled"] or not k: raise Problem("marker", "there is no completion to review")
+            if fingerprint(collect(d["root"], g["spec"])) != k["hashes"]: raise Problem("changed", "evidence changed since that completion; ask Claude for a new finished line")
+            k.update(id=new_id(), suspended=False, tries=0, retry_at=0)
+            g.update(granted=g["granted"] + 1, finished=None, reviewed=None, monitor=True, allow_flagged=bool(allow_flagged))
+            return {"goal": label}
+        return self.update(s, "retry", change)
+
+    def mark_closed(self, s):
+        def change(d, t):
+            if d["lease"]: raise Problem("owner", "a run of this tool still owns the session")
+            d["host"] = "ended"
+            return {"by": "user"}
+        return self.update(s, "closed", change)
+
+    def blocked(self, s, action, goal, problem=None):
+        """Remember what kept a step from starting (sign-in, version), so it is shown and tried again later instead of at every look."""
+        key = f"{action}:{goal or ''}"
+        with self.tx() as c:
+            v, d = self._get(c, s)
+            if d is None or (not problem and key not in d["blocked"]): return
+            if problem: d["blocked"][key] = problem | {"action": action, "goal": goal, "at": self.clock()}
+            else: del d["blocked"][key]
+            self._save(c, s, v, d)
+
+    def unblock(self, s):
+        return self.update(s, "unblock", lambda d, t: d["blocked"].clear())
+
+    def ack(self, key):
+        """True for the first window that takes this notification (a finished step or an incident)."""
+        with self.tx() as c:
+            if c.execute("update actions set ack=1 where id=? and ack=0", (key,)).rowcount: return True
+            if c.execute("select 1 from actions where id=?", (key,)).fetchone(): return False
+            told = self._meta(c, "told") or []
+            if key in told: return False
+            self._put(c, "told", (told + [key])[-200:])
+            return True
+
+    # ------------------------------------------------------------ gates and claims
+
+    @staticmethod
+    def presence(d, s, agents):
+        """'busy', 'idle', 'closed' or 'unknown'. The official session list outranks our last hook event."""
+        live = agents.get(s) if agents is not None else None
+        if live: return "busy" if live.get("status") in ("busy", "waiting") else "idle"
+        if d["host"] in ("closed", "ended") or (agents is not None and d["agent"]): return "closed"
+        return "unknown"
+
+    def review_gate(self, d, g, s, t, agents=None):
+        if not d["enabled"] or not g["enabled"]: return gate("disabled")
+        if g["finished"]: return gate("finished")
+        if t < d["last"] - CLOCK_SLACK: return gate("clock")
+        if t >= g["deadline"]: return gate("deadline")
+        if d["conflict"]: return gate("conflict")
+        if d["jobs"]: return gate("jobs")
+        if not d["external"]: return gate("external")
+        if d["pending_result"]: return gate("result")
+        k = g["candidate"]
+        if d["incident"] and not (k and not k["suspended"]): return gate("quota")
+        if not k: return gate("marker")
+        if k["suspended"]: return gate("suspended")
+        where = self.presence(d, s, agents)
+        if where == "busy": return gate("busy")
+        if g["require_close"] and (d["lease"] or where != "closed"): return gate("close")
+        due = max(k["since"], d["last"]) + g["idle"]
+        if t < due: return gate("quiet", due)
+        if k["confirm_idle"] and where == "unknown": return gate("idle-unknown")
+        if k.get("retry_at", 0) > t: return gate("again", k["retry_at"])
+        last = g["reviewed"]
+        if last and last["key"] == evidence_key(k): return gate("same")
+        return None
+
+    def resume_gate(self, d, s, t, agents=None):
+        """None when an automatic continuation may start now."""
+        goals = active_goals(d)
+        if not d["enabled"] or not goals: return gate("finished" if d["enabled"] and any(g["finished"] for g in d["goals"].values()) else "disabled")
+        if t < d["last"] - CLOCK_SLACK: return gate("clock")
+        if not active_goals(d, t): return gate("deadline")
+        if d["mode"] != "managed": return gate("observe")
+        if all(g["completed"] for g in goals.values()): return gate("goals-done")
+        if d["conflict"]: return gate("conflict")
+        if d["jobs"]: return gate("jobs")
+        if not d["external"]: return gate("external")
+        if d["lease"]: return gate("owner")
+        i = d["incident"]
+        if not i: return gate("no-incident")
+        if i["native_seen"] or i["manual_attempt"] or i["progress"]: return gate("native")
+        if i["auto_blocked"]: return gate("native-off")
+        reset = i["reset_at"] or i["reset_observed"]
+        if not reset: return gate("no-reset")
+        if t < reset + GRACE: return gate("grace", reset + GRACE)
+        where = self.presence(d, s, agents)
+        if where == "busy": return gate("busy")
+        if where != "closed":
+            if d["when_open"] != "fork" or where == "unknown": return gate("open")
+            if t < reset + NATIVE_FIRST: return gate("native-first", reset + NATIVE_FIRST)
+        return None
+
+    def _budget(self, c, d, g, s, action, t):
+        """Shared, account-wide brakes. Counted in the same transaction as the claim, so two windows cannot overspend."""
+        limits, day = self._limits(c), t - 86400
+        if action == "review":
+            k = g["candidate"]
+            if c.execute("select 1 from actions where sid=? and action='review' and bucket=?", (s, k["id"])).fetchone(): return gate("claimed")
+            if g["review"] not in ("cli", "gui-queue"): return None
+            rows = [(r["goal"], r["sid"], r["status"], r["ts"]) for r in c.execute("select goal,sid,status,ts from actions where action='review' and json_extract(body,'$.dispatched') is not null")]
+            done = ("reviewed", "queued_unverified", "dispatching")
+            if sum(r[0] == g["spec"]["id"] and r[1] == s and r[3] >= g["created"] and r[2] in done for r in rows) >= limits["review_attempts"] + g["granted"]:
+                return gate("attempts")
+            cool = self._meta(c, "codex_cooldown")
+            if cool and cool["until"] > t: return gate("cooldown", cool["until"], client="codex")
+            if sum(r[2] == "dispatching" for r in rows) >= limits["review_parallel"]: return gate("running")
+            recent = [r[3] for r in rows if r[3] >= day]
+            if len(recent) >= limits["review_per_day"]: return gate("budget", min(recent, default=t) + 86400)
+            return None
+        if c.execute("select 1 from actions where sid=? and action='resume' and bucket=?", (s, d["incident"]["id"])).fetchone(): return gate("claimed")
+        if d["resumes"] >= limits["resume_per_session"]: return gate("resume-cap")
+        rows = c.execute("select status,ts from actions where action='resume' and json_extract(body,'$.dispatched') is not null and (ts>=? or status='dispatching')", (day,)).fetchall()
+        if any(r["status"] == "dispatching" for r in rows): return gate("running")
+        cool = self._meta(c, "cooldown")
+        if cool and cool["until"] > t: return gate("cooldown", cool["until"])
+        usage = self._meta(c, "usage") or {}
+        full = self._full(usage.get("windows") or {}, t)
+        if full: return gate("used-up", max(w["resets_at"] for w in full.values()) + GRACE)
+        if len(rows) >= limits["resume_per_day"]: return gate("budget", min(r["ts"] for r in rows) + 86400)
+        last = max((r["ts"] for r in rows), default=0)
+        if t < last + limits["resume_gap_minutes"] * 60: return gate("spacing", last + limits["resume_gap_minutes"] * 60)
+        if not d["incident"]["confirmed"] and self.readable(usage): return gate("unconfirmed")
+        return None
+
+    def check(self, s, action, goal=None, agents=None):
+        with self.tx(False) as c: return self._check(c, s, *self._get(c, s), action, goal, agents)
+
+    def _check(self, c, s, v, d, action, goal, agents):
+        if d is None: return gate("untracked")
+        t = self.clock()
+        if action == "resume": return self.resume_gate(d, s, t, agents) or self._budget(c, d, None, s, action, t)
+        g = d["goals"].get(goal)
+        return gate("untracked") if g is None else self.review_gate(d, g, s, t, agents) or self._budget(c, d, g, s, action, t)
+
+    def claim(self, s, action, goal=None, agents=None):
+        """Reserve one step. The unique key makes this safe across windows and terminals."""
+        with self.tx() as c:
+            v, d = self._get(c, s)
+            why = self._check(c, s, v, d, action, goal, agents)
+            if why: return None, why
+            t = self.clock()
+            how = None
+            if action == "resume": how = "resume" if self.presence(d, s, agents) == "closed" else "fork"
+            bucket = d["goals"][goal]["candidate"]["id"] if action == "review" else d["incident"]["id"]
+            q = Claim(new_id(), s, goal, action, how, v, bucket, d)
+            c.execute("insert into actions(id,sid,goal,action,bucket,status,ts,body) values(?,?,?,?,?,?,?,?)",
+                      (q.id, s, goal, action, bucket, "claimed", t, j({"pid": os.getpid(), "how": how})))
+            self._event(c, s, "claim-" + action, t, {"id": q.id, "goal": goal})
+            return q, None
+
+    def begin(self, q, agents=None):
+        """Check again after slow preflight. Returns the session that will do the work, or None."""
+        with self.tx() as c:
+            v, d = self._get(c, q.session)
+            t = self.clock()
+            g = d["goals"].get(q.goal) if d and q.goal else None
+            if q.action == "resume": ok = v == q.version and not self.resume_gate(d, q.session, t, agents)
+            else: ok = bool(g and g["candidate"] and g["candidate"]["id"] == q.bucket and not self.review_gate(d, g, q.session, t, agents))
+            if not ok:
+                c.execute("delete from actions where id=? and status='claimed'", (q.id,))    # nothing ran, so nothing is used up
+                return None
+            body = json.loads(c.execute("select body from actions where id=?", (q.id,)).fetchone()["body"]) | {"dispatched": t}
+            worker = q.session
+            if q.action == "resume":
+                d["resumes"] += 1
+                if q.how == "fork": worker = body["child"] = self._fork(c, q, d, t)
+                else:
+                    for g in d["goals"].values():
+                        if g["candidate"]: g["candidate"]["suspended"] = True
+                    d.update(lease=q.id, pids=[os.getpid()], host="open", phase="active", pending_result=True, incident=None, signals={})
+                self._save(c, q.session, v, d)
+            if c.execute("update actions set status='dispatching',body=? where id=? and status='claimed'", (j(body), q.id)).rowcount != 1:
+                raise Problem("claimed", "already claimed; not retried")
+            self._event(c, q.session, "dispatch-" + q.action, t, {"id": q.id, "goal": q.goal, "how": q.how})
+            return worker
+
+    def _fork(self, c, q, d, t):
+        """Move the open goals to a copy of the conversation, so an open panel and our run never write to one session."""
+        child = str(uuid.uuid4())
+        n = new_session(d["root"], t) | {k: d[k] for k in ("mode", "when_open", "permissions", "model", "max_turns", "external", "announce", "wrapup", "title", "named", "resumes")}
+        n.update(parent=q.session, lease=q.id, pids=[os.getpid()], host="open", phase="active", pending_result=True)
+        for label, g in active_goals(d, t).items():
+            n["goals"][label] = json.loads(j(g)) | {"candidate": None, "note": None}
+            g.update(enabled=False, monitor=False, moved=child)
+        d.update(child=child, incident=None, phase="idle", recovery={"status": "forked", "at": t, "child": child})
+        c.execute("insert into sessions values(?,?,?)", (child, 0, j(n)))
+        self._event(c, child, "forked", t, {"from": q.session})
+        return child
+
+    def undo(self, q, worker):
+        """The client never started: put the session back as it was, except that this attempt is used up."""
+        with self.tx() as c:
+            v, d = self._get(c, q.session)
+            if worker == q.session:
+                if d["lease"] != q.id: return
+                d.update(lease=None, pids=[], host="closed", pending_result=False)
+            else:
+                _, n = self._get(c, worker)
+                for label, g in d["goals"].items():
+                    if g.get("moved") == worker: g.update(enabled=True, monitor=n["goals"][label]["monitor"], moved=None)
+                d.update(child=None, recovery=None)
+                for table in ("sessions", "events"): c.execute(f"delete from {table} where sid=?", (worker,))
+            d.update(incident=q.context["incident"], phase="quota")
+            self._save(c, q.session, v, d)
+
+    def stop(self, action):
+        """Ask a running step to end. Its own process sees this within a second and stops only the client it started."""
+        with self.tx() as c:
+            row = c.execute("select body from actions where id=? and status='dispatching'", (action,)).fetchone()
+            if not row: raise Problem("not-running", "this step is not running")
+            c.execute("update actions set body=? where id=?", (j(json.loads(row["body"]) | {"stop": True}), action))
+        return {"stopping": action}
+
+    def stopping(self, action):
+        with self.tx(False) as c:
+            row = c.execute("select json_extract(body,'$.stop') as stop from actions where id=?", (action,)).fetchone()
+            return bool(row and row["stop"])
+
+    def finish(self, q, status, detail, verdict=None, again=None):
+        """`again`: seconds until the same completion may be tried once more after a passing failure."""
+        with self.tx() as c:
+            t = self.clock()
+            row = c.execute("select body from actions where id=? and status in ('dispatching','claimed')", (q.id,)).fetchone()
+            if not row: return
+            c.execute("update actions set status=?,body=? where id=?", (status, j(json.loads(row["body"]) | detail | {"ended": t}), q.id))
+            self._event(c, q.session, "result-" + q.action, t, {"id": q.id, "goal": q.goal, "status": status})
+            if q.action != "review": return
+            v, d = self._get(c, q.session)
+            g = d and d["goals"].get(q.goal)
+            if not g: return
+            frozen, k = q.context["goals"][q.goal]["candidate"], g["candidate"]
+            tries = k.get("tries", 0) if k else 0
+            if again and k and k["id"] == q.bucket and tries < 2:
+                k.update(id=new_id(), tries=tries + 1, retry_at=t + again * 3 ** tries)
+            g["reviewed"] = {"action": q.id, "status": status, "verdict": verdict, "ts": t, "key": evidence_key(frozen) if status in ("reviewed", "handoff_ready", "queued_unverified") else None}
+            if verdict == "complete" and g["candidate"] and evidence_key(g["candidate"]) == g["reviewed"]["key"]: g.update(finished=t, monitor=False)
+            self._save(c, q.session, v, d)
+
+    # ------------------------------------------------------------ runs of our own
+
+    def lease(self, s, headless=False):
+        token = new_id()
+        def change(d, t):
+            if d["mode"] != "managed" or not d["enabled"] or not active_goals(d, t): raise Problem("not-managed", "not eligible for a managed launch")
+            if d["lease"] or d["conflict"]: raise Problem("owner", "another run still owns this session")
+            if d["host"] == "open": raise Problem("open", "the session appears to be open elsewhere")
+            if d["incident"]: raise Problem("quota", "a usage limit is unresolved; wait for the reset or continue by hand")
+            for g in d["goals"].values():
+                if g["candidate"]: g["candidate"]["suspended"] = True
+            d.update(lease=token, pids=[os.getpid()], host="open", phase="active", last=t, pending_result=headless)
+            return {"lease": token}
+        self.update(s, "owner-start", change)
+        return token
+
+    def lease_pid(self, s, token, pid):
+        with self.tx() as c:
+            v, d = self._get(c, s)
+            if d and d["lease"] == token:
+                d["pids"].append(pid)
+                self._save(c, s, v, d)
+
+    def waiting(self, s, token, until, kind):
+        """The official client reports that it waits for a reset in place."""
+        with self.tx() as c:
+            v, d = self._get(c, s)
+            if not d or d["lease"] != token: return
+            value = {"until": until, "kind": kind} if until else None
+            if d["waiting"] == value: return
+            d["waiting"] = value
+            if until:
+                for g in active_goals(d, self.clock()).values(): g["deadline"] = max(g["deadline"], min(until + 86400, g["created"] + MAX_HOURS * 3600))
+            self._save(c, s, v, d)
+
+    def release(self, s, token, known=True, success=None, partial=False):
+        def change(d, t):
+            if d["lease"] != token: raise Problem("owner", "lease mismatch")
+            if not known: return {"process": "unknown; retained lease"}
+            fresh = [g for g in d["goals"].values() if g["candidate"] and not g["candidate"]["suspended"]]
+            if success is False or (d["pending_result"] and not success):
+                for g in fresh: g.update(candidate=None, note={"code": "run-failed", "at": t})
+                if not d["incident"]: d["phase"] = "closed" if partial else "error"
+            else:
+                for g in fresh: g["completed"] = True
+                if not d["incident"]: d["phase"] = "closed"
+            if d["conflict"] and d["incident"]: d["incident"]["manual_attempt"] = True
+            d.update(lease=None, pids=[], host="open" if d["conflict"] else "closed", conflict=False, pending_result=False, waiting=None)
+            return {"process": "exited", "success": success}
+        return self.update(s, "owner-exit", change)
+
+    def reap(self, agents):
+        """A reboot or a killed window must not leave steps 'running' or sessions locked forever."""
+        with self.tx() as c:
+            t = self.clock()
+            for row in c.execute("select id,sid,ts,body from actions where status in ('claimed','dispatching')").fetchall():
+                body = json.loads(row["body"])
+                if t - row["ts"] < 60 or alive(body.get("pid")): continue
+                c.execute("update actions set status='uncertain',body=? where id=?", (j(body | {"reason": "process-gone", "ended": t}), row["id"]))
+                self._event(c, row["sid"], "process-gone", t, {"id": row["id"]})
+            for row in c.execute("select sid,version,body from sessions").fetchall():
+                d, s = json.loads(row["body"]), row["sid"]
+                changed = False
+                live = agents.get(s) if agents is not None else None
+                if d["lease"] and d["pids"] and not live and not any(alive(p) for p in d["pids"]):
+                    lost = d["pending_result"]           # an unattended run counts only with its result; a terminal session was validated live
+                    for g in d["goals"].values():
+                        if not g["candidate"] or g["candidate"]["suspended"]: continue
+                        g.update({"candidate": None, "note": {"code": "run-failed", "at": t}} if lost else {"completed": True})
+                    d.update(lease=None, pids=[], host="closed", phase="error" if lost else "quota" if d["incident"] else "closed",
+                             conflict=False, pending_result=False, waiting=None)
+                    self._event(c, s, "owner-lost", t, {})
+                    changed = True
+                if live:
+                    if not d["agent"]: d["agent"], changed = {"since": t, "missing": None}, True
+                    if d["agent"]["missing"]: d["agent"]["missing"], changed = None, True
+                    if d["host"] != "open": d["host"], changed = "open", True
+                    if live.get("name") and live["name"] != d["title"] and not d["named"]: d["title"], changed = live["name"][:200], True
+                elif agents is not None and d["agent"] and d["host"] == "open" and not d["lease"]:
+                    missing = d["agent"]["missing"]
+                    if missing is None: d["agent"]["missing"], changed = t, True
+                    elif t - missing >= 20:
+                        d.update(host="ended", phase="quota" if d["phase"] == "quota" else "closed")
+                        self._event(c, s, "closed-by-list", t, {})
+                        changed = True
+                if changed: self._save(c, s, row["version"], d)
+
+    def runner(self, me, label=None):
+        """Only one window or terminal dispatches at a time; the others just watch."""
+        with self.tx() as c:
+            t, now = self.clock(), self._meta(c, "runner")
+            if now and now["id"] != me and t - now["beat"] < RUNNER_TTL: return False, now
+            if not now or now["id"] != me or t - now["beat"] > RUNNER_TTL / 4:       # a needless write would wake every window
+                now = {"id": me, "label": label, "beat": t}
+                self._put(c, "runner", now)
+            return True, now
+
+    def leave(self, me):
+        with self.tx() as c:
+            now = self._meta(c, "runner")
+            if now and now["id"] == me: self._put(c, "runner", None)
+
+    def history(self, s, last=200):
+        with self.tx(False) as c:
+            rows = c.execute("select ts,event,detail from events where sid=? order by n desc limit ?", (sid(s), last)).fetchall()
+        return [{"ts": r["ts"], "event": r["event"], "detail": json.loads(r["detail"])} for r in reversed(rows)]

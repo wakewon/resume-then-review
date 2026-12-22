@@ -65,7 +65,7 @@ credentials.json
 secrets.json
 judge.local.json
 
-# Session Watch state, review artifacts, and development logs
+# Recorded state, review material and development logs
 .session-watch/
 .session-watch-*/
 session-watch-*-state/

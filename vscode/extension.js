@@ -1,337 +1,441 @@
 'use strict';
+// VS Code host: keeps the picture of all sessions current, starts steps that are due, and serves the setup page.
 const vscode = require('vscode');
-const path = require('node:path');
-const fs = require('node:fs/promises');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
 const core = require('./core');
-const {window,workspace,commands,Uri,TreeItem,ThemeIcon} = vscode;
-const localFolder = () => workspace.workspaceFolders?.find(f => f.uri.scheme === 'file')?.uri.fsPath;
-const confirm = async (message,detail,button) =>
-  await window.showWarningMessage(message,{modal:true,detail},button) === button;
+const text = require('./media/text');
+const {window, workspace, commands, env, Uri, TreeItem, ThemeIcon, ThemeColor, TreeItemCollapsibleState: Fold} = vscode;
 
-async function initialGateway(context) {
-  const current = context.globalState.get('gateway');
-  if (current) return core.settings(current);
-  try {
-    const file = path.join(core.statePath(false),'vscode-defaults.json');
-    return core.settings(JSON.parse(await fs.readFile(file,'utf8')));
-  } catch { return {...core.defaults}; }
-}
+const NAME = 'Resume Then Review';
+const RUNNING = ['claimed', 'dispatching'];
+const CLAUDE = 'anthropic.claude-code';
+const pauseFor = ms => new Promise(resolve => setTimeout(resolve, ms));
+const real = p => { try { return fs.realpathSync(p); } catch { return p; } };
+const folders = () => (workspace.workspaceFolders || []).filter(f => f.uri.scheme === 'file').map(f => ({root: real(f.uri.fsPath), name: f.name}));
+const titleOf = x => x.title || '会话 ' + x.session.slice(0, 8);
+const cancelled = () => Object.assign(new Error('已取消。'), {code: 'cancelled'});
+const ask2 = async (message, detail, button) => { if (await window.showWarningMessage(message, {modal: true, detail}, button) !== button) throw cancelled(); };
 
 async function activate(context) {
-  let gateway = await initialGateway(context);
-  let enabled = context.globalState.get('judgeEnabled',false);
-  let project = localFolder() || '';
-  let demo = project === core.sample;
-  let panel, currentPick, pickWorkspace, busy = false, disposed = false;
-  let rows = [];
-  const tasks = new Map();
+  const me = crypto.randomUUID();
+  const log = window.createOutputChannel(NAME, {log: true});
   const changes = new vscode.EventEmitter();
-  const send = message => panel?.webview.postMessage(message);
-  const notify = (message, error=false) => {
-    if (panel) send({type:'notice',message,error});
-    else (error ? window.showErrorMessage : window.showInformationMessage)(message);
-  };
-  const credential = async g => {
-    const saved = await context.secrets.get(core.secretName);
-    if (!saved) return;
-    const entry = JSON.parse(saved);
-    if (entry.scope === core.scope(g)) return entry.key;
-  };
-  async function publishGateway() {
-    const stored = await context.secrets.get(core.secretName);
-    const hasKey = !!(stored && JSON.parse(stored).scope === core.scope(gateway));
-    send({type:'gateway',gateway,hasKey,stored:!!stored,enabled});
-  }
-  async function refresh() {
-    const source = demo;
-    const next = await core.run(source,['status']);
-    if (disposed || source !== demo) return;
-    rows = next;
-    changes.fire();
-    send({type:'state',rows,demo,project,workspace:localFolder() || '',
-      running:[...tasks.keys()].filter(k => k.startsWith(source+'|')).map(k=>k.split('|')[1])});
-  }
-  const tree = {
-    onDidChangeTreeData:changes.event,
-    getTreeItem: x => x,
-    getChildren() {
-      const item = (title,icon,command,args=[]) => {
-        const node = new TreeItem(title);
-        node.iconPath = new ThemeIcon(icon);
-        node.command = {title, command,arguments:args};
-        return node;
-      };
-      return [item('打开管理台','dashboard','sessionWatch.open'),
-        item('接入项目','folder-opened','sessionWatch.setup'),
-        item('配置判断网关','settings-gear','sessionWatch.gateway'),
-        ...rows.slice().reverse().map(r=>{
-          const active = tasks.has(demo+'|'+r.session);
-          const node = item(r.goal+' · '+r.session.slice(0,8),active?'pulse':r.enabled?'circle-outline':'circle-slash',
-            'sessionWatch.open',[r.session]);
-          node.description=(demo?'示例 · ':'')+(active?'监控中':!r.enabled?'已停用':r.phase);
-          return node;
-        })];
+  const tasks = new Set();                  // steps started by this window
+  const told = new Set();                   // notifications this window has dealt with
+  const bundled = await bundledTool();
+  let at = null, view = null, trouble = null;
+  let state = 'loading';                    // loading | missing | old | ready
+  let panel, looking, dueAt = 0, watcher, nudge, stampSeen = 0, disposed = false, moved = false;
+
+  // ------------------------------------------------ the command line part
+
+  async function bundledTool() {
+    for (const folder of [path.join(context.extensionPath, 'cli'), path.join(context.extensionPath, '..')]) {
+      try { return {folder, version: /^VERSION = "([^"]+)"/m.exec(await fs.promises.readFile(path.join(folder, 'watch_core.py'), 'utf8'))[1]}; } catch { /* next */ }
     }
-  };
-  async function open(tab='sessions', id) {
-    if (panel) {
-      panel.reveal();
-      await refresh();
-      send({type:'tab',tab,id});
+    return {folder: null, version: context.extension.packageJSON.version};
+  }
+  const prefix = () => workspace.getConfiguration('sessionWatch').get('prefix') || '~/.local';
+
+  async function find() {
+    at = await core.installation(prefix());
+    state = !at ? 'missing' : !at.tool || core.newer(bundled.version, at.version) ? 'old' : 'ready';
+  }
+  function ask(op, args = {}, key) {
+    if (state !== 'ready') return Promise.reject(new Error(state === 'missing' ? '请先安装命令行部分。' : '请先更新命令行部分。'));
+    return core.call(at, op, args, key);
+  }
+
+  // One look at everything. The command line part decides what may start; only one window at a time gets that list.
+  function look() {
+    looking ||= (async () => {
+      try {
+        await find();
+        if (state === 'ready') {
+          await fs.promises.mkdir(at.home, {recursive: true, mode: 0o700});
+          follow();
+          const seen = await stamp();
+          const next = await ask('poll', {me, label: workspace.name || '没有打开文件夹的窗口'});
+          if (disposed) return;
+          stampSeen = seen;                  // a change during the look, ours or not, leads to one more look
+          view = next;
+          if (!moved) await moveGateway();
+          dueAt = Date.now() + pause() * 1000;
+          start(view.ready);
+          tell();
+        } else { view = null; dueAt = Date.now() + 300000; }
+        trouble = null;
+      } catch (e) {
+        trouble = e.message;
+        dueAt = Date.now() + 60000;
+        log.error(e.message);
+      }
+    })().finally(() => { looking = undefined; if (!disposed) publish(); });
+    return looking;
+  }
+  const fresh = async () => { await looking; await look(); };
+
+  function pause() {
+    const waits = view.sessions.flatMap(x => x.goals.filter(g => g.monitor).map(g => g.gate.code));
+    let s = 300;
+    if (view.sessions.some(x => x.presence === 'busy')) s = 120;
+    if (waits.some(c => c === 'close' || c === 'idle-unknown')) s = 60;
+    if (tasks.size || view.sessions.some(x => x.runs.some(r => RUNNING.includes(r.status)))) s = 30;
+    return Math.max(5, view.next_due ? Math.min(s, view.next_due - view.now + 1) : s);
+  }
+
+  // Hooks and other windows write to the state database; its file time says when another look is worthwhile.
+  const stamp = () => fs.promises.stat(path.join(at.home, 'watch.db')).then(x => x.mtimeMs, () => 0);
+  function follow() {
+    if (watcher?.folder === at.home) return;
+    watcher?.close();
+    try {
+      watcher = fs.watch(at.home, (event, name) => {
+        if (name === 'watch.db') nudge ||= setTimeout(async () => { nudge = undefined; if (!disposed && await stamp() !== stampSeen) await fresh(); }, 700);
+      });
+      watcher.folder = at.home;
+      watcher.on('error', () => { watcher?.close(); watcher = undefined; });
+    } catch { watcher = undefined; }          // the timer below still looks every few minutes
+  }
+
+  function start(items) {
+    for (const item of items) {
+      const k = JSON.stringify(item);
+      if (tasks.has(k)) continue;
+      tasks.add(k);
+      const goal = view.sessions.find(x => x.session === item.session)?.goals.find(g => g.id === item.goal);
+      const done = () => { if (tasks.delete(k) && !disposed) void fresh(); };
+      log.info(`${item.action} ${item.session.slice(0, 8)} ${item.goal || ''}`);
+      (async () => core.dispatch(at, item, goal?.judge && view.judge ? await credential(view.judge) : undefined, done))().catch(e => { log.error(e.message); done(); });
+    }
+  }
+
+  // ------------------------------------------------ telling the user
+
+  const here = x => folders().some(f => core.inside(x.root, f.root) || core.inside(f.root, x.root));
+
+  // Every window sees every session. The one with the project open speaks first; the state directory makes sure only one does.
+  async function claim(key, x) {
+    if (told.has(key)) return false;
+    told.add(key);
+    await pauseFor(here(x) ? 0 : window.state.focused ? 3000 : 9000);
+    return !disposed && ask('ack', {key}).catch(() => false);
+  }
+
+  function tell() {
+    for (const x of view.sessions) for (const r of x.runs) {
+      if (!r.ack && ![...RUNNING, 'stopped'].includes(r.status) && view.now - (r.ended || r.ts) < 86400) void tellRun(x, r).catch(e => log.error(e.message));
+    }
+    for (const a of view.attention) if (a.code === 'continue') void tellReset(a).catch(e => log.error(e.message));
+  }
+  async function tellRun(x, r) {
+    if (!await claim(r.id, x)) return;
+    const g = x.goals.find(y => y.id === r.goal);
+    const open = view.attention.some(a => a.code === 'unfinished' && a.action === r.id);
+    const message = `${titleOf(x)}${g ? ` ·「${g.title || g.id}」` : ''}：${text.runText(r)}${open ? '，目标还没有完成' : ''}`;
+    const good = r.status === 'recovered' || r.verdict === 'complete' || ['handoff_ready', 'queued_unverified'].includes(r.status);
+    const buttons = r.action === 'resume' ? {'在 Claude Code 中打开': () => openClaude(r.child || x.session)}
+      : r.status === 'reviewed' ? {'查看意见': () => openReport(r.id), ...(r.verdict === 'complete' ? {} : {'带回 Claude 修改': () => rework(r.id)})}
+      : ['handoff_ready', 'queued_unverified'].includes(r.status) ? (r.backend === 'dot' ? {'打开审阅包': () => openPacket(r.id)} : {'在 Codex 中打开': () => openCodex(r.id)})
+      : {'查看': () => open('home', x.session)};
+    await offer(good ? 'info' : 'warn', message, buttons);
+  }
+  async function tellReset(a) {
+    const x = view.sessions.find(y => y.session === a.session);
+    if (!x || !await claim(a.key, x)) return;
+    const [message, buttons] = text.attention(a, x, view.now);
+    const go = buttons.find(b => b[1] === 'claude');
+    await offer('info', `${titleOf(x)}：${message}`, {...(go ? {[go[0]]: () => openClaude(x.session, go[2].prompt)} : {}), '查看': () => open('home', x.session)});
+  }
+  async function offer(kind, message, buttons) {
+    const pick = await (kind === 'info' ? window.showInformationMessage : window.showWarningMessage)(message, ...Object.keys(buttons));
+    if (pick) await guard(buttons[pick]);
+  }
+  async function guard(fn) {
+    try { return await fn(); } catch (e) { if (e.code !== 'cancelled') window.showErrorMessage(`${NAME}：${e.message}`); }
+  }
+
+  // ------------------------------------------------ handing over to the official apps
+
+  async function openClaude(session, prompt = '') {
+    const x = view?.sessions.find(y => y.session === session) || {session, root: folders()[0]?.root || core.home, presence: 'unknown'};
+    if (prompt) await env.clipboard.writeText(prompt);
+    const copied = prompt ? '要发送的内容已复制，粘贴后发送即可。' : '';
+    if (['busy', 'idle'].includes(x.presence) && x.client && !/vscode/.test(x.client)) {
+      window.showInformationMessage(`「${titleOf(x)}」还在${x.client === 'cli' ? '终端' : '另一个应用'}里开着，请到那里继续。${copied}`);
       return;
     }
-    const media = Uri.joinPath(context.extensionUri,'media');
-    const html = await fs.readFile(path.join(media.fsPath,'index.html'),'utf8');
-    const view = window.createWebviewPanel('sessionWatch.dashboard','Session Watch',vscode.ViewColumn.Active,
-      {enableScripts:true,retainContextWhenHidden:true,localResourceRoots:[media]});
-    panel = view;
-    view.iconPath = Uri.joinPath(media,'watch.svg');
-    view.onDidDispose(()=>{ if (panel===view) panel=undefined; });
-    view.webview.onDidReceiveMessage(async msg=>{
-      if (msg?.type === 'ready') {
-        await publishGateway();
-        await refresh().catch(e=>notify(e.message,true));
-        send({type:'tab',tab,id});
-        return;
+    if (!here(x)) {
+      await ask2('先打开这个会话的项目文件夹', `${x.root}\n\nClaude Code 只能在会话所属的文件夹里打开它。${copied}`, '在新窗口打开项目');
+      await commands.executeCommand('vscode.openFolder', Uri.file(x.root), {forceNewWindow: true});
+      return;
+    }
+    if (!vscode.extensions.getExtension(CLAUDE)) throw new Error(`这个窗口没有安装 Claude Code 扩展。可以在终端里运行 claude --resume ${x.session}。${copied}`);
+    // A string keeps the exact encoding; a Uri object would be re-encoded and lose & and # in the text.
+    await env.openExternal(core.claudeLink(env.uriScheme, x.session, prompt));
+    if (prompt) window.setStatusBarMessage('$(check) 内容已填入输入框并复制，确认后再发送', 8000);
+  }
+  async function openCodex(action) {
+    const {link} = await ask('review', {action});
+    if (!link.startsWith('codex://')) throw new Error('链接无效。');
+    await env.openExternal(link);
+  }
+  async function openReport(action) {
+    const r = await ask('review', {action});
+    if (r.report) await commands.executeCommand('markdown.showPreview', Uri.file(r.report));
+    else await window.showTextDocument(Uri.file(r.log || path.join(r.packet, 'request.json')), {preview: true});
+  }
+  async function openPacket(action) { await commands.executeCommand('revealFileInOS', Uri.file(path.join((await ask('review', {action})).packet, 'REVIEW.md'))); }
+  async function rework(action) {
+    const r = await ask('review', {action});
+    const x = view.sessions.find(y => y.session === r.session), g = x?.goals.find(y => y.id === r.goal);
+    if (!r.verdict || !g) throw new Error('这次审阅没有可用的意见。');
+    await openClaude(x.session, core.reworkPrompt(g, r));
+  }
+
+  // ------------------------------------------------ gateway
+
+  async function credential(g) {
+    try {
+      const entry = JSON.parse(await context.secrets.get(core.secretName));
+      return entry.scope === core.scope(g) ? entry.key : undefined;
+    } catch { return undefined; }
+  }
+  // 0.4 kept the gateway address in this extension's settings. It now lives in the state directory, where the terminal can use it too.
+  async function moveGateway() {
+    moved = true;
+    if (view.judge || context.globalState.get('gatewayMoved')) return;
+    let old = context.globalState.get('gateway');
+    if (!old) { try { old = JSON.parse(await fs.promises.readFile(path.join(at.home, 'vscode-defaults.json'), 'utf8')); } catch { /* none */ } }
+    try { if (old) view.judge = await ask('judge-save', {config: core.upgraded(old)}); } catch (e) { log.warn('gateway settings were not taken over: ' + e.message); }
+    await context.globalState.update('gatewayMoved', true);
+  }
+  async function gatewayState() {
+    const g = view?.judge || null;
+    return {config: g || core.defaults, saved: !!g, stored: !!await context.secrets.get(core.secretName), key: !!(g && await credential(g)), tested: !!g && context.globalState.get('gatewayTested') === JSON.stringify(g)};
+  }
+  async function enterKey(g) {
+    const key = await window.showInputBox({title: `${NAME} · 网关密钥`, prompt: `只会发送到 ${core.endpoint(g)}。请使用网关自己的密钥，不要填 Claude 或 Codex 的登录凭据。`, password: true, ignoreFocusOut: true,
+      validateInput: v => /^[!-~]{1,2048}$/.test(v) ? null : '密钥不能为空，也不能包含空格。'});
+    if (!key) throw cancelled();
+    await context.secrets.store(core.secretName, JSON.stringify({scope: core.scope(g), key}));
+    return key;
+  }
+
+  // ------------------------------------------------ what the page may ask for
+
+  async function consent() {
+    if (context.globalState.get('consent') === 1) return;
+    await ask2('开启自动步骤前请确认', '• 额度恢复后，会用你已登录的官方 Claude Code 在后台继续「自动续跑」的会话；目标完成后，会用官方 Codex 做一次只读审阅。\n'
+      + '• 两边都会消耗你自己的订阅额度，次数有上限，可以在「设置与诊断」里调整。\n• 只在 VS Code 开着、电脑没有休眠时运行。\n• 随时可以用「全部暂停」停下所有自动步骤。', '明白，开启');
+    await context.globalState.update('consent', 1);
+  }
+
+  const quiet = new Set(['sessions', 'history', 'goals', 'goal-save', 'goal-delete', 'goal-check', 'hooks-plan', 'picked', 'doctor', 'review', 'purge', 'limits']);    // nothing on the overview changes
+  const pass = new Set([...quiet, 'enroll', 'configure', 'rules', 'monitor', 'pause-all', 'unblock', 'disable', 'forget', 'confirm', 'accept', 'retry', 'closed', 'arm', 'job', 'stop', 'project-add', 'project-drop', 'hooks-apply', 'usage']);
+  const before = {
+    monitor: a => a.on && consent(),
+    enroll: a => a.rules?.monitor && consent(),
+    retry: a => a.allow_flagged && ask2('仍然送审？', '审阅材料里有像密钥的内容，它会随材料发送给 Codex。请先确认那只是示例或已经失效。', '仍然送审'),
+    disable: a => !a.goal && ask2('停止跟踪这个会话？', '自动步骤会停止，已有记录保留。会话本身不受影响，之后可以重新添加。', '停止跟踪'),
+    forget: () => ask2('删除这个会话的记录？', '会删除跟踪记录、审阅包和审阅意见，不能恢复。Claude Code 里的会话和项目文件不受影响。', '删除记录'),
+    purge: a => ask2(`删除 ${a.days} 天前的审阅材料？`, '会删除旧的审阅包、审阅意见和运行日志，不能恢复。每次审阅的结论仍会保留。', '删除'),
+  };
+  async function op(name, args) {
+    if (!pass.has(name)) throw new Error('不支持的操作。');
+    if (state === 'ready') await before[name]?.(args);
+    return ask(name, args);
+  }
+
+  const calls = {
+    ready: () => publish(),
+    look: () => fresh(),
+    async batch({items}) {                    // several changes, one look at the end; says which ones failed
+      const failed = [];
+      for (const [i, x] of items.entries()) {
+        try { await op(x.op, x.args); } catch (e) { if (e.code === 'cancelled') throw e; failed.push({i, message: e.message}); }
       }
-      if (busy || !workspace.isTrusted || !msg || typeof msg.type!=='string') return;
-      busy = true;
-      if (!msg.quiet) send({type:'busy',value:true});
-      try { await dispatch(msg); }
-      catch (e) { notify(e.message,true); }
-      finally { busy=false; if (!msg.quiet) send({type:'busy',value:false}); }
-    });
-    const resource = file => view.webview.asWebviewUri(Uri.joinPath(media,file)).toString();
-    view.webview.html = html.replaceAll('{{nonce}}',crypto.randomBytes(18).toString('base64'))
-      .replaceAll('{{source}}',view.webview.cspSource).replace('{{css}}',resource('app.css')).replace('{{js}}',resource('app.js'));
-  }
-  async function setEnabled(value) {
-    if (enabled !== value) await context.globalState.update('judgeEnabled',value);
-    enabled=value;
-  }
-  async function configure(msg) {
-    if (msg.type === 'forget') {
-      if (!await confirm('清除已保存的网关密钥？','正在进行的请求不会被取消。','清除密钥')) return;
+      await fresh();
+      return failed;
+    },
+    async 'pick-folder'() {
+      const hit = await window.showOpenDialog({canSelectFiles: false, canSelectFolders: true, openLabel: '选择项目'});
+      if (!hit) throw cancelled();
+      return real(hit[0].fsPath);
+    },
+    async 'pick-files'({root, many}) {
+      const hits = await window.showOpenDialog({defaultUri: Uri.file(root), canSelectMany: !!many, openLabel: '选择文件'});
+      if (!hits) throw cancelled();
+      return hits.map(u => {
+        const file = real(u.fsPath);
+        if (!core.inside(file, root)) throw new Error('只能选择项目文件夹里的文件。');
+        return path.relative(root, file).split(path.sep).join('/');
+      });
+    },
+    async 'goal-import'({root}) {
+      const hit = await window.showOpenDialog({defaultUri: Uri.file(root), filters: {'目标文件': ['json']}, openLabel: '导入目标'});
+      if (!hit) throw cancelled();
+      return ask('goal-load', {file: hit[0].fsPath});
+    },
+    async 'pick-code'() {
+      const code = crypto.randomUUID();
+      await env.clipboard.writeText('WATCH_PICK ' + code);
+      return code;
+    },
+    async terminal({session, prompt}) {
+      const x = view.sessions.find(y => y.session === session);
+      if (!x || !text.unstarted(x)) throw new Error('这个会话已经开始过了，请从 Claude Code 里打开它。');
+      const args = core.argv(at, 'run-owned', session, '--new', ...(prompt ? ['--prompt', prompt] : []));
+      window.createTerminal({name: 'Claude · ' + titleOf(x), cwd: x.root, shellPath: at.python, shellArgs: args, iconPath: new ThemeIcon('eye')}).show();
+    },
+    claude: ({session, prompt}) => openClaude(session, prompt),
+    codex: ({action}) => openCodex(action),
+    report: ({action}) => openReport(action),
+    packet: ({action}) => openPacket(action),
+    rework: ({action}) => rework(action),
+    copy: ({value}) => env.clipboard.writeText(String(value).slice(0, 20000)),
+    async 'open-file'({root, file}) {
+      const full = real(path.resolve(root, file));
+      if (!view.projects.some(p => p.root === root) || !core.inside(full, root)) throw new Error('只能打开项目里的文件。');
+      await window.showTextDocument(Uri.file(full), {preview: true, viewColumn: vscode.ViewColumn.Beside});
+    },
+    'open-folder': ({root}) => commands.executeCommand('vscode.openFolder', Uri.file(root), {forceNewWindow: true}),
+    async install() {
+      if (!bundled.folder) throw new Error('扩展包里缺少命令行部分，请重新安装扩展。');
+      const x = await core.install(bundled.folder, prefix(), at);
+      log.info(`command line part ${x.version} installed`);
+      await fresh();
+      return x;
+    },
+    log: () => log.show(),
+    async 'gateway-save'({config}) {
+      await ask('judge-save', {config: core.settings(config)});
+      await fresh();
+    },
+    async 'gateway-test'({config, renew}) {
+      const g = core.settings(config);
+      const key = !renew && await credential(g) || await enterKey(g);
+      await ask('judge-save', {config: g});
+      const {label} = await ask('judge-check', {config: g}, key);
+      await context.globalState.update('gatewayTested', label === 'COMPLETE' ? JSON.stringify(g) : undefined);
+      await fresh();
+      if (label !== 'COMPLETE') throw new Error(`网关连得上，但样例判断成了 ${label}。请换一个模型再试。`);
+    },
+    async 'gateway-forget'() {
+      await ask2('清除保存的网关密钥？', '开启了预检的目标会停在送审之前，直到重新填写密钥。', '清除密钥');
       await context.secrets.delete(core.secretName);
-      await setEnabled(false); await publishGateway();
-      notify('密钥已清除，完成判断已关闭。'); return;
-    }
-    if (msg.type === 'judgeOff') {
-      await setEnabled(false); await publishGateway(); notify('已关闭后续监控的网关判断。'); return;
-    }
-    const g = core.settings(msg.gateway);
-    const changed = JSON.stringify(gateway)!==JSON.stringify(g);
-    let key = await credential(g);
-    if (msg.type==='enterKey' || (msg.type==='test' && !key)) {
-      const entry = await window.showInputBox({title:'Session Watch · 网关专用密钥',
-        prompt:'仅向 '+core.endpoint(g)+' 发送。请勿使用 Claude 或 Codex 登录令牌。',
-        password:true,ignoreFocusOut:true,validateInput:v=>/^[!-~]{1,2048}$/.test(v)?null:'请输入不含空格的网关专用密钥。'});
-      if (!entry) return;
-      await setEnabled(false);
-      await context.secrets.store(core.secretName,JSON.stringify({scope:core.scope(g),key:entry}));
-      key=entry;
-    }
-    if (changed) await setEnabled(false);
-    gateway=g;
-    await context.globalState.update('gateway',g);
-    await publishGateway();
-    if (msg.type!=='test') {
-      notify(key?'配置已保存。可测试连接。':'参数已保存，尚未绑定此端点的密钥。'); return;
-    }
-    await setEnabled(false);
-    await publishGateway();
-    const result = await core.run(false,['judge-check',...core.judgeArgs(g)],key);
-    if (result.label!=='COMPLETE') throw new Error('已连接，但样例返回 '+result.label+'，完成判断保持关闭。');
-    if (msg.enable) await setEnabled(true);
-    await publishGateway();
-    notify('测试通过 · COMPLETE。'+(enabled?'新启动的监控将使用此网关。':'网关判断仍处于关闭状态。'));
-  }
-  function stop(key) {
-    const t=tasks.get(key);
-    if (t) { clearTimeout(t.timer); tasks.delete(key); }
-  }
-  async function start(r) {
-    const source = demo;
-    const k=source+'|'+r.session;
-    if (tasks.has(k)) throw new Error('此窗口正在监控该会话。');
-    const g=enabled ? gateway : null;
-    if (g && !await credential(g)) throw new Error('请先为此网关录入并测试密钥。');
-    const detail=[r.workspace, r.session, '终审方式 · '+r.review,
-      r.mode==='managed'?'托管模式可能恢复一次已关闭的 Claude 会话。':'观察模式不会恢复 Claude。',
-      g?'目标、验收描述和最后回复将发往 '+core.endpoint(g):'未启用网关判断。',
-      '每 30 秒检查一次。关闭本 VS Code 窗口后停止。'].join('\n');
-    if (!await confirm('启动实时监控？',detail,'启动监控')) return;
-    const task={};
-    tasks.set(k,task);
-    const loop=async()=>{
-      if (disposed || tasks.get(k)!==task) return;
-      try {
-        if ((enabled?gateway:null)!==g) throw new Error('判断设置已变更，请确认后重新启动监控。');
-        const secret=g && await credential(g);
-        if (g && !secret) throw new Error('未找到网关密钥，监控已暂停。');
-        if (tasks.get(k)!==task) return;
-        const result=await core.run(source,['tick',r.session,'--live',...(g?core.judgeArgs(g):[])],secret);
-        if (disposed || tasks.get(k)!==task) return;
-        const [fresh]=await core.run(source,['status',r.session]);
-        if (tasks.get(k)!==task) return;
-        const done = !fresh?.enabled || Date.parse(fresh.deadline)<=Date.now() ||
-          fresh.actions.some(a=>a.action==='review' || ['uncertain','hold','invalidated'].includes(a.status));
-        if (done) {
-          stop(k);
-          const last=fresh?.actions.at(-1);
-          notify('监控结束 · '+(last?.status||result.review),['uncertain','hold','invalidated'].includes(last?.status));
-        } else task.timer=setTimeout(loop,30000);
-        await refresh();
-      } catch (e) {
-        if (tasks.get(k)===task) { stop(k); notify(e.message,true); await refresh().catch(()=>{}); }
+      await fresh();
+    },
+  };
+
+  async function handle(message) {
+    const {call, args = {}, seq} = message || {};
+    if (typeof call !== 'string' || typeof seq !== 'number' || !args || typeof args !== 'object') return;
+    let answer;
+    try {
+      let value;
+      if (Object.hasOwn(calls, call)) value = await calls[call](args);
+      else {
+        value = await op(call, args);
+        if (!quiet.has(call)) await fresh();
       }
-    };
-    void loop();
-    notify('已开始监控 '+r.session.slice(0,8)+'。');
+      answer = {ok: true, value};
+    } catch (e) { answer = {ok: false, code: e.code || 'error', message: e.message, detail: e.detail}; }
+    panel?.webview.postMessage({reply: seq, ...answer});
   }
-  async function chooseProject(kind) {
-    let root;
-    if (kind==='sample') root=core.sample;
-    else if (kind==='workspace') root=localFolder();
-    else root=(await window.showOpenDialog({canSelectFiles:false,canSelectFolders:true,canSelectMany:false,
-      openLabel:'选择本地项目'}))?.[0]?.fsPath;
-    if (!root) return;
-    const resolved=await fs.realpath(root);
-    if (!(await fs.stat(resolved)).isDirectory()) throw new Error('请选择文件夹。');
-    project=resolved;
-    demo=project===core.sample;
-    currentPick=pickWorkspace=undefined;
-    send({type:'project',project, demo});
-    await refresh();
+
+  // ------------------------------------------------ page, sidebar and status bar
+
+  async function publish() {
+    const mine = view?.attention || [];
+    const on = view ? view.sessions.reduce((n, x) => n + x.goals.filter(g => g.monitor).length, 0) : 0;
+    commands.executeCommand('setContext', 'sessionWatch.state', state);
+    changes.fire();
+    tree.badge = mine.length ? {value: mine.length, tooltip: `${mine.length} 项需要你处理`} : undefined;
+    if (state === 'ready' && !view?.sessions.length && !trouble) bar.hide();
+    else {
+      const busy = view?.sessions.some(x => x.runs.some(r => RUNNING.includes(r.status)));
+      bar.text = state === 'loading' ? '$(eye) …' : state !== 'ready' ? `$(eye) ${state === 'missing' ? '待安装' : '待更新'}` : trouble ? '$(eye) 读不到状态'
+        : `$(${busy ? 'sync~spin' : on ? 'eye' : 'eye-closed'}) 监控 ${on}${mine.length ? ` · 待处理 ${mine.length}` : ''}`;
+      bar.tooltip = trouble || usageLine() || NAME;
+      bar.backgroundColor = mine.length || trouble ? new ThemeColor('statusBarItem.warningBackground') : undefined;
+      bar.show();
+    }
+    panel?.webview.postMessage({push: 'state', value: {state, trouble, view, folders: folders(), gateway: await gatewayState(), userHome: core.home, bundled: bundled.version, installed: at && {version: at.version, home: at.home}, prefix: prefix(), stateHome: core.stateHome()}});
   }
-  async function setup(msg) {
-    if (!project) throw new Error('请先选择本地项目。');
-    const plan=await core.hookPlan(project,demo);
-    if (msg.type==='hooks') {
-      if (!plan.changed) { notify('此项目的 Hook 已就绪。'); return; }
-      if (!await confirm('安装项目 Hook？',plan.file+'\n合并 9 类事件，保留原有项目配置。请在受信任的项目中操作。','合并安装')) return;
-      await core.installHooks(project,demo,plan);
-      notify('安装完成，请新开 Claude 会话以加载 Hook。'); return;
-    }
-    if (plan.changed) throw new Error('请先安装项目 Hook。');
-    if (msg.type==='pick') {
-      currentPick=crypto.randomUUID(); pickWorkspace=project;
-      await vscode.env.clipboard.writeText('WATCH_PICK '+currentPick);
-      send({type:'pick',code:currentPick});
-      notify('选择消息已复制。请在目标 Claude 会话中单独发送，然后点击「查找会话」。'); return;
-    }
-    if (msg.type==='find') {
-      if (!currentPick || pickWorkspace!==project) throw new Error('请先复制选择消息。');
-      const hits=await core.run(demo,['picked',currentPick]);
-      if (hits.length!==1 || hits[0].cwd!==project) throw new Error('没有找到唯一匹配。确认在同一项目发送消息，选择码有效期为 30 分钟。');
-      send({type:'picked',id:hits[0].sid}); notify('已找到唯一匹配的会话。'); return;
-    }
-    const m=msg.form;
-    if (!['observe','managed'].includes(m.mode) || !['cli','gui','dot'].includes(m.review)) throw new Error('登记模式无效。');
-    const id=m.mode==='managed'?crypto.randomUUID():m.session.trim();
-    if (!core.validId(id)) throw new Error('请输入小写会话 UUID 或使用选择消息。');
-    const goal=path.resolve(project,m.goal);
-    if (path.isAbsolute(m.goal) || !goal.startsWith(project+path.sep) || /[\r\n]/.test(m.goal))
-      throw new Error('目标文件必须是项目内的相对路径且不能经过链接。');
-    const resolved=await fs.realpath(goal).catch(()=>undefined);
-    if (!resolved) throw new Error('未找到目标文件，请先在项目中准备 goal.json 或填写已有文件的相对路径。');
-    if (resolved!==goal) throw new Error('目标文件路径不能经过链接。');
-    if (!Number.isInteger(m.idle) || m.idle<60 || !Number.isInteger(m.hours) || m.hours<1 || m.hours>168)
-      throw new Error('静默时间至少 60 秒，时限为 1 到 168 小时。');
-    const args=['enroll',id,'--workspace',project,'--goal',goal,'--mode',m.mode,'--review',m.review,
-      '--idle-seconds',String(m.idle),'--max-hours',String(m.hours)];
-    if (m.external===true) args.push('--all-external-jobs-tracked');
-    if (m.close===true) args.push('--require-close');
-    if (m.mode==='managed') args.push('--claude-model','haiku');
-    await core.run(demo,args);
-    await refresh(); send({type:'tab',tab:'sessions',id}); notify('已登记。监控默认关闭。');
+  function usageLine() {
+    const w = view?.usage.windows;
+    return w && NAME + '\n' + Object.entries(w).map(([k, x]) => `${text.windowName(k)} ${x.used}%${x.resets_at ? `，${text.clock(x.resets_at)} 重置` : ''}`).join('\n') + `\n${text.clock(view.usage.at)} 读取`;
   }
-  async function dispatch(msg) {
-    if (['save','enterKey','test','forget','judgeOff'].includes(msg.type)) {
-      if (tasks.size) throw new Error('请先停止本窗口的监控，再修改网关设置。');
-      await configure(msg); return;
-    }
-    if (msg.type==='refresh') return refresh();
-    if (msg.type==='folder') return chooseProject(msg.kind);
-    if (msg.type==='source') {
-      demo=msg.demo===true;
-      if ((project===core.sample)!==demo) project=demo?core.sample:(localFolder()===core.sample?'':localFolder()||'');
-      currentPick=pickWorkspace=undefined;
-      send({type:'project',project,demo});
-      return refresh();
-    }
-    if (['hooks','pick','find','enroll'].includes(msg.type)) return setup(msg);
-    if (!core.validId(msg.id)) throw new Error('请选择会话。');
-    const source=demo;
-    const [r]=await core.run(source,['status',msg.id]);
-    if (!r) throw new Error('会话未登记。');
-    const k=source+'|'+r.session;
-    if (msg.type==='events') {
-      const events=await core.run(source,['events',r.session]);
-      send({type:'events',id:r.session,events:events.slice(-60)}); return;
-    }
-    if (msg.type==='verdict') {
-      const action=r.actions.find(a=>a.status==='reviewed'||a.status==='handoff_ready');
-      if (!action || !/^[a-f0-9]{32}$/.test(action.id)) throw new Error('尚无可打开的审阅结果。');
-      const dir=path.join(core.statePath(source),'review-inbox',action.id);
-      const file=path.join(dir,action.status==='reviewed'?'verdict.md':'REVIEW.md');
-      if (await fs.realpath(file)!==file) throw new Error('审阅包路径无效。');
-      await window.showTextDocument(await workspace.openTextDocument(file),{preview:true,viewColumn:vscode.ViewColumn.Beside}); return;
-    }
-    if (msg.type==='stop') { stop(k); notify('已停止后续检查。已发出的请求会继续完成。'); }
-    else if (msg.type==='dry') {
-      const result=await core.run(source,['tick',r.session]);
-      send({type:'dry',id:r.session,result});
-    } else if (msg.type==='disable') {
-      if (!await confirm('永久停用这个登记？',r.session+'\n不会取消已发出的任务。停用后请用新会话重新登记。','停用登记')) return;
-      await core.run(source,['disable',r.session]); stop(k);
-      notify('已停用登记。');
-    } else if (msg.type==='start') {
-      if (!r.enabled || Date.parse(r.deadline)<=Date.now()) throw new Error('会话已停用或过期。');
-      if (!r.all_external_jobs_tracked) throw new Error('登记时未确认外部作业状态，不能自动执行。');
-      if (r.actions.some(a=>a.action==='review')) throw new Error('终审已认领，此登记不会重试。');
-      await start(r);
-    } else if (msg.type==='reset') {
-      if (!r.enabled || !r.incident || r.mode!=='managed') throw new Error('当前没有待确认的托管限额事件。');
-      const kind=await window.showQuickPick([{label:'五小时窗口',value:'5h'},{label:'每周窗口',value:'weekly'}],
-        {title:'选择 Claude 官方提示的限额窗口'});
-      if (!kind) return;
-      const when=await window.showInputBox({title:'输入官方显示的重置时间（含时区）',
-        placeHolder:'YYYY-MM-DDTHH:mm:ss+08:00',
-        validateInput:v=>/T.*(?:Z|[+-]\d\d:\d\d)$/.test(v) && Date.parse(v)>Date.now()?null:'请填写含时区的未来时间。'});
-      if (!when || !await confirm('确认时间来自 Claude 官方显示？',kind.label+' · '+when+'\n请勿自行推算。托管会话满足条件后可能自动续跑一次。','确认并登记')) return;
-      await core.run(source,['arm-reset',r.session,'--kind',kind.value,'--time',when,'--from-official-display']);
-      notify('重置时间已登记。');
-    } else if (msg.type==='job') {
-      const name=await window.showInputBox({title:msg.done?'登记作业结束':'登记作业开始',
-        prompt:msg.done?'正在运行的作业 · '+r.jobs.join(', '):'作业名称以字母或数字开头，可包含 - 和 _',
-        validateInput:v=>/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(v)?null:'无效的作业名称'});
-      if (name) await core.run(source,[msg.done?'job-done':'job-start',r.session,name]);
-    } else if (msg.type==='launch') {
-      if (r.mode!=='managed' || r.phase!=='enrolled' || r.claude_model!=='haiku' || !r.enabled)
-        throw new Error('只能启动新登记的 Haiku 托管会话。');
-      if (!await confirm('启动一次只读 Haiku 会话？',r.workspace+'\n请确认这是受信任的项目，Claude 将读取目标和对应的证据。','启动 Haiku')) return;
-      const marker=JSON.stringify({goal:r.goal,checks:r.checks});
-      const goal=await window.showInputBox({title:'只读核查指令',prompt:'请勿填写密钥或敏感信息。指令会作为本机 Claude 命令行参数。',
-        value:'请只读核查 '+JSON.stringify(r.goal_file||'goal.json')+' 及其证据。不要启动作业。给出简短证据，仅在整项目标完成时，最后单独一行原样输出 WATCH_COMPLETE '+marker});
-      if (!goal) return;
-      notify('Haiku 核查已启动。');
-      void core.run(source,['run-owned',r.session,'--new','--headless','--prompt',goal])
-        .then(()=>notify('Haiku 进程已结束，请核对完成状态。'),e=>notify(e.message,true))
-        .finally(()=>refresh().catch(()=>{}));
-    }
-    await refresh();
+
+  const bar = window.createStatusBarItem('sessionWatch.status', vscode.StatusBarAlignment.Right, 90);
+  bar.name = NAME;
+  bar.command = 'sessionWatch.open';
+  const TONE = {ok: ['pass', 'testing.iconPassed'], run: ['sync', 'charts.blue'], wait: ['clock', undefined], you: ['bell-dot', 'charts.orange'], off: ['circle-slash', 'disabledForeground']};
+  const icon = tone => new ThemeIcon(TONE[tone][0], TONE[tone][1] && new ThemeColor(TONE[tone][1]));
+  const RANK = ['you', 'run', 'wait', 'off', 'ok'];
+  const tree = window.createTreeView('sessionWatch.sessions', {showCollapseAll: true, treeDataProvider: {
+    onDidChangeTreeData: changes.event,
+    getChildren(node) {
+      if (!view) return [];
+      if (!node) return view.projects.filter(p => view.sessions.some(x => x.root === p.root)).map(p => ({kind: 'project', p}));
+      if (node.kind === 'project') return view.sessions.filter(x => x.root === node.p.root).map(x => ({kind: 'session', x}));
+      return node.kind === 'session' ? node.x.goals.map(g => ({kind: 'goal', x: node.x, g})) : [];
+    },
+    getTreeItem({kind, p, x, g}) {
+      if (kind === 'project') {
+        const n = view.attention.filter(a => a.root === p.root || view.sessions.some(y => y.session === a.session && y.root === p.root)).length;
+        return Object.assign(new TreeItem(p.name, Fold.Expanded), {id: p.root, description: n ? `${n} 项待处理` : '', tooltip: p.root, iconPath: new ThemeIcon('folder'), contextValue: 'project'});
+      }
+      const command = {command: 'sessionWatch.open', title: '查看', arguments: [x.session]};
+      if (kind === 'session') {
+        const tones = x.goals.map(y => text.goalTone(y, x)), hot = view.attention.some(a => a.session === x.session);
+        const about = text.limitText(x, view.now) || text.stateText(x);
+        return Object.assign(new TreeItem(titleOf(x), x.goals.length ? Fold.Expanded : Fold.None), {id: x.session, description: about, tooltip: `${titleOf(x)}\n${x.session}\n${text.MODE[x.mode]} · ${about}`,
+          iconPath: icon(hot ? 'you' : RANK.find(t => tones.includes(t)) || 'off'), contextValue: 'session', command});
+      }
+      const say = text.goalText(g, x, view.now);
+      return Object.assign(new TreeItem(g.title || g.id), {id: x.session + g.id, description: say, tooltip: `${g.goal}\n\n${say}`, iconPath: icon(text.goalTone(g, x)),
+        contextValue: g.finished || !g.enabled ? 'goal-done' : g.monitor ? 'goal-on' : 'goal-off', command});
+    },
+  }});
+
+  async function open(tab = 'home', session) {
+    const show = () => panel?.webview.postMessage({push: 'show', value: {tab, session}});
+    if (panel) { panel.reveal(); show(); return; }
+    const media = Uri.joinPath(context.extensionUri, 'media');
+    const page = panel = window.createWebviewPanel('sessionWatch.dashboard', NAME, vscode.ViewColumn.Active, {enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [media]});
+    page.iconPath = Uri.joinPath(media, 'watch.svg');
+    page.onDidDispose(() => { if (panel === page) panel = undefined; });
+    page.webview.onDidReceiveMessage(async m => { await handle(m); if (m?.call === 'ready') show(); });
+    page.onDidChangeViewState(e => { if (e.webviewPanel.visible) void look(); });
+    const link = file => page.webview.asWebviewUri(Uri.joinPath(media, file)).toString();
+    page.webview.html = (await fs.promises.readFile(Uri.joinPath(media, 'index.html').fsPath, 'utf8')).replaceAll('{{nonce}}', crypto.randomBytes(18).toString('base64'))
+      .replaceAll('{{source}}', page.webview.cspSource).replace('{{css}}', link('app.css')).replace('{{text}}', link('text.js')).replace('{{js}}', link('app.js'));
   }
-  const register = (name, fn) => context.subscriptions.push(commands.registerCommand('sessionWatch.'+name,async arg=>{
-    try { await fn(arg); } catch (e) { window.showErrorMessage(e.message); }
-  }));
-  register('open',id=>open('sessions',core.validId(id)?id:undefined));
-  register('gateway',()=>open('gateway'));
-  register('setup',()=>open('setup'));
-  register('refresh',refresh);
-  context.subscriptions.push(changes,window.registerTreeDataProvider('sessionWatch.sessions',tree),
-    {dispose(){disposed=true; for(const k of tasks.keys()) stop(k); panel?.dispose();}});
-  await refresh().catch(()=>{});
+
+  const register = (name, fn) => context.subscriptions.push(commands.registerCommand('sessionWatch.' + name, arg => guard(() => fn(arg))));
+  const change = on => async ({x, g}) => { await op('monitor', {session: x.session, goal: g.id, on}); await fresh(); };
+  register('open', id => open('home', core.validId(id) ? id : undefined));
+  register('setup', node => open('add', node?.p?.root));
+  register('gateway', () => open('settings'));
+  register('refresh', fresh);
+  register('install', async () => { await calls.install(); window.showInformationMessage(`${NAME}：命令行部分 ${at.version} 已就绪。`); });
+  register('pauseAll', async () => { const {paused} = await op('pause-all', {}); await fresh(); window.showInformationMessage(paused ? `已暂停 ${paused} 个目标的自动步骤。正在运行的步骤会继续完成，可以在管理页停止。` : '没有开启的自动步骤。'); });
+  register('monitorOn', change(true));
+  register('monitorOff', change(false));
+  register('openClaude', ({x}) => openClaude(x.session));
+
+  const timer = setInterval(() => { if (Date.now() >= dueAt) void look(); }, 10000);     // wall-clock time, so waking from sleep is noticed
+  context.subscriptions.push(log, changes, tree, bar, workspace.onDidChangeWorkspaceFolders(() => publish()), window.onDidChangeWindowState(e => { if (e.focused && Date.now() >= dueAt) void look(); }),
+    workspace.onDidChangeConfiguration(e => { if (e.affectsConfiguration('sessionWatch')) void fresh(); }), context.secrets.onDidChange(() => publish()),
+    {dispose() { disposed = true; clearInterval(timer); clearTimeout(nudge); watcher?.close(); panel?.dispose(); }});
+  leave = () => state === 'ready' && ask('leave', {me}).catch(() => {});
+  void look();
+  return {me, look: fresh, ask, calls, state: () => ({state, view, trouble, at})};
 }
-module.exports={activate};
+
+let leave = () => {};
+module.exports = {activate, deactivate: () => leave()};

@@ -1,60 +1,90 @@
 'use strict';
-const test=require('node:test');
-const assert=require('node:assert/strict');
-const core=require('../core');
-const gateway=core.settings({...core.defaults,base:'https://example.invalid/v1/'});
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const core = require('../core');
+const gateway = core.settings({...core.defaults, base: 'https://example.invalid/v1/'});
 
-test('Anthropic base, endpoint and CLI options agree',()=>{
-  assert.equal(core.endpoint(gateway),'https://example.invalid/v1/messages');
-  assert.deepEqual(core.judgeArgs(gateway),['--judge-provider','anthropic','--judge-base-url',
-    'https://example.invalid/v1','--judge-auth','bearer','--judge-model','claude-haiku-5-5','--judge-max-tokens','1024']);
-  assert.equal(core.endpoint(core.settings({...gateway,provider:'openai',base:'https://example.invalid/proxy'})),
-    'https://example.invalid/proxy/v1/chat/completions');
+test('gateway addresses are normalised and the endpoint follows the protocol', () => {
+  assert.equal(core.endpoint(gateway), 'https://example.invalid/v1/messages');
+  assert.equal(core.endpoint(core.settings({...gateway, provider: 'openai', base: 'https://example.invalid/proxy'})), 'https://example.invalid/proxy/v1/chat/completions');
+  assert.deepEqual(core.upgraded({provider: 'openai', base: 'https://old.invalid', auth: 'bearer', model: 'm', limit: 512}), {provider: 'openai', base: 'https://old.invalid', auth: 'bearer', model: 'm', max_tokens: 512});
 });
 
-test('credentials are bound to the endpoint, protocol and authentication scheme',()=>{
-  for (const other of [{base:'https://elsewhere.invalid/v1'},{provider:'openai'},{auth:'x-api-key'}]) {
-    assert.notEqual(core.scope(gateway),core.scope({...gateway,...other}));
-  }
-  assert.equal(core.scope(gateway),core.scope({...gateway,model:'haiku'}));
-  assert.equal('key' in core.settings({...gateway,key:'do-not-store'}),false);
+test('a stored key is bound to address, protocol and kind of authentication', () => {
+  for (const other of [{base: 'https://elsewhere.invalid/v1'}, {provider: 'openai'}, {auth: 'x-api-key'}]) assert.notEqual(core.scope(gateway), core.scope({...gateway, ...other}));
+  assert.equal(core.scope(gateway), core.scope({...gateway, model: 'haiku'}));
+  assert.equal(core.scope(gateway), '["anthropic","https://example.invalid/v1/messages","bearer"]');      // the form 0.4 stored
+  assert.equal('key' in core.settings({...gateway, key: 'do-not-store'}), false);
 });
 
-test('unsafe paths, markdown, CLI option injection and invalid limits fail validation',()=>{
-  for (const base of ['http://example.invalid','https://user:password@host.invalid',
-    'https://example.invalid/v1/messages','[https://g.invalid](https://g.invalid)','https://example.invalid?q=1',
-    'https://example.invalid#id','https://example.invalid\\another']) {
-    assert.throws(()=>core.settings({...gateway,base}));
-  }
-  for (const values of [{auth:'query-key'},{provider:'bad'},{model:'--live'},{limit:0},{limit:4097}]) {
-    assert.throws(()=>core.settings({...gateway,...values}));
-  }
+test('unsafe gateway values are refused', () => {
+  for (const base of ['http://example.invalid', 'https://user:password@host.invalid', 'https://example.invalid/v1/messages', '[https://g.invalid](https://g.invalid)', 'https://example.invalid?q=1',
+    'https://example.invalid#id', 'https://example.invalid\\another', '', 'https:example.invalid']) assert.throws(() => core.settings({...gateway, base}), undefined, base);
+  for (const bad of [{auth: 'query-key'}, {provider: 'bad'}, {model: '--live'}, {max_tokens: 0}, {max_tokens: 4097}, {max_tokens: 1.5}]) assert.throws(() => core.settings({...gateway, ...bad}));
 });
 
-test('do not reuse terminal credentials or propagate the judge key for non-judge commands',()=>{
-  const parent={WATCH_JUDGE_CUSTOM:'fixture',WATCH_OWNER:'fake',WATCH_GATEWAY_API_KEY:'old',ANTHROPIC_API_KEY:'old',PATH:'/bin'};
-  const plain=core.environment(parent);
-  assert.equal(Object.keys(plain).length,1);
-  assert.equal(core.environment(parent,'new').WATCH_GATEWAY_API_KEY,'new');
-  assert.equal(parent.WATCH_GATEWAY_API_KEY,'old');
-  assert(!JSON.stringify(core.judgeArgs(gateway)).includes('fixture'));
+test('child processes get no credentials or overrides from the environment', () => {
+  const parent = {WATCH_OWNER: 'x', WATCH_GATEWAY_API_KEY: 'old', ANTHROPIC_API_KEY: 'k', ANTHROPIC_BASE_URL: 'u', OPENAI_API_KEY: 'k', CLAUDE_CODE_OAUTH_TOKEN: 't', CLAUDE_CODE_USE_BEDROCK: '1', PYTHONPATH: '/x', ELECTRON_RUN_AS_NODE: '1', PATH: '/bin', HOME: '/h', CODEX_HOME: '/c'};
+  const env = core.environment(parent);
+  assert.deepEqual(Object.keys(env).sort(), ['CODEX_HOME', 'HOME', 'PATH']);
+  assert.ok(env.PATH.startsWith('/bin'));
+  assert.equal(core.environment(parent, 'new').WATCH_GATEWAY_API_KEY, 'new');
+  assert.equal(parent.WATCH_GATEWAY_API_KEY, 'old');
 });
 
-test('hook merging preserves third-party settings and is idempotent',()=>{
-  const old={theme:'fixture',hooks:{Stop:[{hooks:[{command:'other'}]}]}};
-  const item={hooks:[{command:'/usr/bin/python /home/tools/watch.py --home /state hook'}]};
-  const addition={hooks:{Stop:[item],SessionStart:[item]}};
-  const merged=core.mergeHooks(old,addition);
-  assert.equal(merged.hooks.Stop.length,2);
-  assert.equal(merged.theme,old.theme);
-  assert.equal(old.hooks.Stop.length,1);
-  assert.deepEqual(core.mergeHooks(merged,addition),merged);
-  assert.throws(()=>core.mergeHooks(merged,{hooks:{Stop:[{hooks:[{command:'/tools/watch.py --home /other hook'}]}]}}));
-  assert.throws(()=>core.mergeHooks({disableAllHooks:true},addition));
+test('session ids must be exact lowercase UUIDs', () => {
+  assert.ok(core.validId('f1890d55-241d-429a-a066-186b3eaace42'));
+  for (const bad of ['--live', 'F1890D55-241D-429A-A066-186B3EAACE42', '', null]) assert.ok(!core.validId(bad));
 });
 
-test('session IDs must be exact lowercase UUIDs',()=>{
-  assert(core.validId('f1890d55-241d-429a-a066-186b3eaace42'));
-  assert(!core.validId('--live'));
-  assert(!core.validId('F1890D55-241D-429A-A066-186B3EAACE42'));
+test('versions compare by number', () => {
+  assert.ok(core.newer('0.10.0', '0.9.9') && core.newer('0.5.0', '0.4') && core.newer('1.0.0', '0.99.0'));
+  assert.ok(!core.newer('0.5.0', '0.5.0') && !core.newer('0.4.9', '0.5.0'));
+});
+
+test('folder checks do not accept look-alike neighbours', () => {
+  assert.ok(core.inside('/a/b/c.txt', '/a/b') && core.inside('/a/b', '/a/b') && core.inside('/a', '/'));
+  assert.ok(!core.inside('/a/bc', '/a/b') && !core.inside('/a', '/a/b'));
+});
+
+test('what is installed is recognised', async t => {
+  const prefix = await fs.mkdtemp(path.join(os.tmpdir(), 'rtr-'));
+  t.after(() => fs.rm(prefix, {recursive: true}));
+  assert.equal(await core.installation(prefix), null);
+  await fs.mkdir(path.join(prefix, 'bin'));
+  await fs.writeFile(path.join(prefix, 'bin/session-watch'), '#!/bin/sh\n');
+  assert.deepEqual(await core.installation(prefix), {version: '0.4'});
+  await fs.mkdir(path.join(prefix, 'share/session-watch'), {recursive: true});
+  const file = path.join(prefix, 'share/session-watch/install.json');
+  await fs.writeFile(file, '{"version":"0.5.0"}');
+  assert.deepEqual(await core.installation(prefix), {version: '0.4'});
+  await fs.writeFile(file, JSON.stringify({version: '0.5.0', python: 'p', tool: 't', home: 'h', starter: 's'}));
+  assert.equal((await core.installation(prefix)).python, 'p');
+});
+
+test('links to the official extension keep the whole text', () => {
+  const id = 'f1890d55-241d-429a-a066-186b3eaace42', prompt = '修改 A&B #1，50% + "x"\nWATCH_COMPLETE {"goal":"g"}';
+  const link = core.claudeLink('vscode', id, prompt);
+  assert.ok(!link.includes('+') && !link.includes('#'));
+  const url = new URL(link);
+  assert.deepEqual([url.protocol, url.host, url.pathname, url.searchParams.get('session'), url.searchParams.get('prompt')], ['vscode:', 'anthropic.claude-code', '/open', id, prompt]);
+  assert.equal(core.claudeLink('cursor', id), `cursor://anthropic.claude-code/open?session=${id}`);
+});
+
+test('findings are handed back as claims to check, never longer than a prompt should be', () => {
+  const goal = {id: 'g', title: '目标', marker: 'WATCH_COMPLETE {"goal":"g","checks":["a"]}'};
+  const verdict = {verdict: 'rework', summary: '还差一点。', findings: ['第 3 行有错'], uncertainties: [], next_step: '改第 3 行。'};
+  const text = core.reworkPrompt(goal, {verdict, report: '/r/verdict.md'});
+  assert.match(text, /核对这些意见是否成立/);
+  assert.ok(text.includes('- 第 3 行有错') && !text.includes('无法确认：') && text.endsWith(goal.marker));
+  const long = core.reworkPrompt(goal, {verdict: {...verdict, findings: ['长'.repeat(9000)]}, report: '/r/verdict.md'});
+  assert.ok(long.length < 2700 && long.includes('/r/verdict.md') && long.endsWith(goal.marker));
+});
+
+test('a missing or broken command line part gives a clear message', async () => {
+  await assert.rejects(core.call({python: '/nonexistent/python', tool: 'x', home: '/tmp'}, 'overview'), {code: 'no-python'});
+  await assert.rejects(core.call({python: process.execPath, tool: 'x', home: '/tmp'}, 'overview'), {code: 'no-answer'});
 });
