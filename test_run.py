@@ -108,6 +108,26 @@ class Clients(Base):
 
 
 class Resume(Clients):
+    def test_denied_calls_require_attention_despite_successful_exit_and_marker(self):
+        self.limited()
+        self.reading()
+        self.store.clock = time.time
+        self.claude(steps=[{"hook": "Stop", "fields": {"last_assistant_message": "Done\n" + w.marker(goal()),
+                    "stop_hook_active": False, "background_tasks": [], "session_crons": []}},
+                    OK | {"permission_denials": [{"tool_name": "Read"}, {"tool_name": "Bash"}, {"tool_name": "Read"}]}])
+        result = run.dispatch(self.store, A, "resume")
+        self.assertEqual((result["status"], result["reason"], result["denied"]), ("partial", "permission-denied", ["Bash", "Read"]))
+        self.assertIsNone(self.g()["candidate"])
+        self.assertFalse(self.g()["completed"])
+        self.assertEqual(run.overview(self.store)["ready"], [])
+        self.assertEqual(run.overview(self.store)["sessions"][0]["needs"], "permission review")
+        # A previously recorded process exit can be successful while action is still needed.
+        with self.store.tx() as db: db.execute("update actions set status='recovered' where action='resume'")
+        self.store.update(A, "fixture", lambda d, t: d.update(phase="idle", host="open"))
+        self.assertEqual(run.overview(self.store)["attention"][0]["needs"], "permission review")
+        self.hook("UserPromptSubmit", prompt="I'll handle that")
+        self.assertIsNone(run.overview(self.store)["sessions"][0]["needs"])
+
     def test_successful_client_exit_with_a_quota_checkpoint_is_partial(self):
         self.limited()
         self.reading()

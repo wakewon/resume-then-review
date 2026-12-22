@@ -840,7 +840,9 @@ class Store:
             detail, say = self._apply(c, s, d, x, e, t, owner, stops)
             title = x.get("session_title")
             if isinstance(title, str) and title and not d["named"]: d["title"] = title[:200]
-            if e != "PostToolBatch" or say: d.update(heard=t, client=client or d["client"])
+            if e != "PostToolBatch" or say:
+                d["heard"] = t
+                if client and not (d.get("idle_owner") and owner == d["lease"]): d["client"] = client
             if j(d) != before: self._save(c, s, v, d)
             if detail is not None: self._event(c, s, e, t, detail)
             return say

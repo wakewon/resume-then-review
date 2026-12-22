@@ -183,7 +183,7 @@ test('a session is continued after its limit reset', async t => {
   w.hook('SessionEnd', {reason: 'other'});
   w.change('st.update(A, "test", lambda d, now: (d["incident"].update(reset_at=t - 400, seen=t - 900), None)[1]); st.usage_reading({"five_hour": {"used": 2, "resets_at": t + 9000}})');
   await until('the continuation', () => one.view().sessions[0].runs.some(r => r.status === 'recovered'));
-  await until('the message', () => one.seen.messages.some(m => /自动续跑完成，目标还没有完成/.test(m.message)));
+  await until('the message', () => one.seen.messages.some(m => /本次自动续跑已结束，目标还没有完成/.test(m.message)));
   assert.deepEqual(one.view().attention.map(a => a.code), ['unfinished']);
   const call = fs.readFileSync(path.join(w.bin, 'claude.log'), 'utf8').trim().split('\n').map(JSON.parse).find(x => x.argv.includes('--resume'));
   assert.equal(call.cwd, w.root);

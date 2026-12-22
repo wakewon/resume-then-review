@@ -151,7 +151,7 @@ async function activate(context) {
     const g = x.goals.find(y => y.id === r.goal);
     const open = view.attention.some(a => a.code === 'unfinished' && a.action === r.id);
     const message = `${titleOf(x)}${g ? ` ·「${g.title || g.id}」` : ''}：${text.runText(r)}${open ? '，目标还没有完成' : ''}`;
-    const good = r.status === 'recovered' || r.verdict === 'complete' || ['handoff_ready', 'queued_unverified'].includes(r.status);
+    const good = (r.status === 'recovered' && !r.denied?.length && !open) || r.verdict === 'complete' || ['handoff_ready', 'queued_unverified'].includes(r.status);
     const buttons = r.action === 'resume' ? {'在 Claude Code 中打开': () => openClaude(r.child || x.session)}
       : r.status === 'reviewed' ? {'查看意见': () => openReport(r.id), ...(r.verdict === 'complete' ? {} : {'带回 Claude 修改': () => rework(r.id)})}
       : ['handoff_ready', 'queued_unverified'].includes(r.status) ? (r.backend === 'dot' ? {'打开审阅包': () => openPacket(r.id)} : {'在 Codex 中打开': () => openCodex(r.id)})

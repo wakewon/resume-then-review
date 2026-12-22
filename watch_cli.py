@@ -125,6 +125,9 @@ def print_status(view, only=None):
         if only not in (None, x["session"]): continue
         flags = [x["mode"], x["presence"]] + (["tracking off"] if not x["enabled"] else []) + (["run in progress"] if x["running"] else [])
         print(f"\n{x['session']}  {x['title'] or ''}\n  {x['root']}  [{', '.join(flags)}]")
+        if x["needs"] == "permission review":
+            run = next(r for r in x["runs"] if r["action"] == "resume")
+            print("  pending  review denied permissions for " + ", ".join(run["denied"]))
         if x["incident"]: print(f"  limit    {x['incident']['text'] or x['incident']['kind'] or 'usage limit'} · resets {when(x['incident']['reset_at'], now)} · {x['resume']['text']}")
         for g in x["goals"]:
             state = "finished" if g["finished"] else g["gate"]["text"]

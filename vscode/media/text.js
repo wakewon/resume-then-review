@@ -37,7 +37,7 @@
   const REVIEW = {cli: 'Codex 自动审阅', gui: '在 Codex 应用里审阅', 'gui-queue': '发到指定的 Codex 会话', dot: '只准备审阅包'};
   const VERDICT = {complete: '通过', rework: '需要修改', wait: '需要你决定'};
   const PRESENCE = {busy: '工作中', idle: '空闲', closed: '已关闭', unknown: '状态未知'};
-  const NEEDS = {'permission prompt': '批准权限', 'input needed': '回答问题', 'sandbox request': '处理沙箱请求', 'worker request': '处理子任务请求', 'dialog open': '处理对话框'};
+  const NEEDS = {'permission prompt': '批准权限', 'permission review': '核对续跑时被拒绝的操作', 'input needed': '回答问题', 'sandbox request': '处理沙箱请求', 'worker request': '处理子任务请求', 'dialog open': '处理对话框'};
   const HOOKS = {ok: '已就绪', none: '还没安装', old: '需要更新', other: '指向另一个状态库', disabled: '被项目设置关闭', broken: '设置文件读不了', gone: '文件夹不存在'};
 
   // ------------------------------------------------ refusals and errors
@@ -55,7 +55,7 @@
     'bad-option': d => ({model: '模型名称无效。', max_turns: '轮数应为 1 到 200。', name: '名称最长 80 个字。'})[d.field] || '选项无效。',
     'bad-limit': '数值超出允许范围。', 'bad-job': '作业名称无效，或者状态不对。', 'bad-request': '界面与命令行部分的版本对不上，请更新。',
     'newer-state': '状态库由更新的版本写入，请更新扩展。', database: '状态库暂时打不开，请稍后再试。', internal: '内部错误，请到「设置与诊断」查看。', gateway: (d, text) => gatewayText(text),
-    untracked: '这个会话没有登记。', 'no-folder': '项目文件夹不存在。', 'project-busy': '请先停止跟踪这个项目里的会话。', 'other-project': '这个会话已经登记在另一个项目里。', moved: '这个会话已在副本中继续，请管理副本。',
+    'permission-denied': '有操作未获权限，需人工核对。', untracked: '这个会话没有登记。', 'no-folder': '项目文件夹不存在。', 'project-busy': '请先停止跟踪这个项目里的会话。', 'other-project': '这个会话已经登记在另一个项目里。', moved: '这个会话已在副本中继续，请管理副本。',
     disabled: '已停止跟踪。', finished: '这个目标已经通过审阅。', deadline: '有效期已过，请先延长。', external: '请先确认没有外部作业，或者都已登记。', owner: '自动续跑还占用着这个会话。',
     'no-incident': '当前没有等待恢复的额度上限。', marker: '还没有可以送审的完成结果。', busy: '会话还在工作，请等它空闲。', changed: '完成之后文件又变了，请让 Claude 重新给出完成行。', claimed: '另一个窗口已经在处理。',
     'not-running': '这一步已经结束。', 'not-managed': '这个会话没有开启自动续跑。', open: '会话还在别处打开着。', quota: '额度还没恢复。',
@@ -188,7 +188,7 @@
   function runText(r) {
     const reason = r.reason ? problem(r.reason, r).replace(/。$/, '') : '';
     if (r.action === 'resume') {
-      const base = {claimed: '准备自动续跑', dispatching: '正在自动续跑', recovered: '自动续跑完成', partial: '自动续跑中途停下', failed: '自动续跑没有成功', stopped: '自动续跑已停止', uncertain: '自动续跑结果不明'}[r.status] || r.status;
+      const base = {claimed: '准备自动续跑', dispatching: '正在自动续跑', recovered: r.denied?.length ? '已恢复，仍需核对权限' : '本次自动续跑已结束', partial: '自动续跑中途停下', failed: '自动续跑没有成功', stopped: '自动续跑已停止', uncertain: '自动续跑结果不明'}[r.status] || r.status;
       const notice = r.how === 'idle' ? (r.status === 'dispatching' ? '，请勿在原窗口发消息' : r.status === 'recovered' ? '，重新打开原会话查看进展' : '') : '';
       return base + notice + (reason && r.status !== 'stopped' ? '：' + reason : '') + (r.denied?.length ? `（没有权限而跳过：${r.denied.join('、')}）` : '');
     }
@@ -214,7 +214,13 @@
       case 'checkpoint-input': return ['额度中断的回复中还有待确认事项或后台任务，请先在原会话核对。', [go]];
       case 'native-stopped': return ['Claude Code 停止了等待，需要你确认下一次重置时间。', [['填写重置时间', 'arm'], go]];
       case 'reset-unknown': return ['遇到额度上限，但没拿到重置时间。', [['读取额度', 'usage'], ['填写重置时间', 'arm']]];
-      case 'waiting': return [`会话在等你${NEEDS[a.needs] || '处理'}。`, [go]];
+      case 'waiting': {
+        if (a.needs === 'permission review') {
+          const names = x?.runs.find(r => r.action === 'resume')?.denied?.join('、');
+          return [`已恢复会话，部分操作未获权限${names ? '（' + names + '）' : ''}。请重新打开原会话核对，暂不自动重试。`, [go]];
+        }
+        return [`会话在等你${NEEDS[a.needs] || '处理'}。`, [go]];
+      }
       case 'silent': return ['会话在工作，但一直没收到它的事件，Hook 可能没生效。', [['检查 Hook', 'hooks', {root: x?.root}]]];
       case 'unfinished': {
         const r = x?.runs.find(y => y.id === a.action);

@@ -301,6 +301,9 @@ def run_claude(store, s, token, argv, cwd, text, seconds, stopping=None, stderr=
     if code == 0 and valid_result(r, s):
         if (store.get(s)[1]["incident"] or {}).get("cause") == "reported":
             return False, facts | {"reason": "limited"}
+        # The client can finish a turn successfully after skipping required
+        # work. Keep any such completion out of unattended review.
+        if denied: return False, facts | {"reason": "permission-denied"}
         return True, facts
     message = r.get("result") if isinstance(r.get("result"), str) else ""
     if r.get("subtype") == "error_max_turns": return False, facts | {"reason": "max-turns"}
@@ -625,7 +628,7 @@ def attention(d, view, t, readable=True):
     if view["presence"] == "busy" and not d["heard"] and t - d["created"] > 600: add("silent")
     if d["conflict"]: add("conflict")
     run = next((r for r in view["runs"] if r["action"] == "resume"), None)
-    if (run and run["status"] not in ("claimed", "dispatching") and not inc and not d["lease"] and d["phase"] in ("closed", "error")
+    if (run and not view["needs"] and run["status"] not in ("claimed", "dispatching") and not inc and not d["lease"] and d["phase"] in ("idle", "closed", "error")
             and d["last"] <= (run.get("ended") or run["ts"]) + 5 and any(g["review"] != "none" and g["enabled"] and not g["finished"] and not g["completed"] for g in goals)):
         add("unfinished", action=run["id"])            # our run is over, nobody has come back to it, and a goal is still open
     for g in goals:
@@ -666,6 +669,13 @@ def overview(store, listing=None, me=None):
                      "jobs": sorted(d["jobs"]), "resume": resume_gate,
                      "incident": d["incident"] and {k: d["incident"][k] for k in ("id", "seen", "cause", "kind", "reset_at", "source", "text", "native", "confirmed")},
                      "goals": [], "runs": actions.get(s, [])[:12]}
+            # Older runs recorded a successful process as recovered even if some
+            # calls were denied. Surface the unresolved decision without rewriting history.
+            last_resume = next((r for r in view["runs"] if r["action"] == "resume"), None)
+            if (last_resume and last_resume.get("denied") and last_resume.get("ended", 0) >= d["last"] and not view["needs"]
+                    and not d["lease"] and not d["incident"] and d["phase"] in ("closed", "idle", "error")
+                    and d["enabled"] and any(not g["completed"] for g in core.active_goals(d, t).values())):
+                view["needs"] = "permission review"
             def start(action, label=None):
                 late = (d["blocked"].get(f"{action}:{label or ''}") or {"at": 0})["at"] + core.TRY_AGAIN
                 if late > t: due.append(late)

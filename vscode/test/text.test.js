@@ -33,6 +33,15 @@ test('gates: every goal and session state', () => {
   }
 });
 
+test('a successful process with denied tools calls for a decision, not a completion', () => {
+  const run = {action: 'resume', status: 'recovered', denied: ['Bash', 'Read'], how: 'idle'};
+  assert.doesNotMatch(T.runText(run), /完成/);
+  assert.match(T.runText(run), /核对权限/);
+  const [message] = T.attention({code: 'waiting', needs: 'permission review'}, session({runs: [run]}));
+  assert.match(message, /Bash、Read/);
+  assert.match(message, /暂不自动重试/);
+});
+
 test('notes about completions', () => {
   for (const code of [...found(/"code": "([a-z-]+)"/g).filter(c => !['done', 'gateway', 'database', 'hooks', 'login'].includes(c)), 'marker-none', 'marker-broken', 'criterion', 'file-missing', 'bundle-large']) {
     chinese(T.noteText({code, check: 'c', file: 'f', missing: ['a'], extra: ['b']}), code);
