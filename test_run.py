@@ -530,7 +530,7 @@ class Loop(Clients):
         self.assertEqual(self.record(), (None, {}))
 
 
-class Hooks(Base):
+class Hooks(Clients):
     def git(self, folder, *args): subprocess.run(["git", "-C", str(folder), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], check=True, capture_output=True)
 
     def repo(self):
@@ -538,6 +538,15 @@ class Hooks(Base):
         self.git(self.root, "add", "proof.txt")
         self.git(self.root, "commit", "-qm", "x")
         (self.root / "sub" / "deep").mkdir(parents=True)
+
+    def test_an_old_client_would_warn_about_unknown_events(self):
+        self.claude(version="2.1.334")
+        with self.assertRaises(w.Problem) as caught: setup.hooks_apply(self.root, self.store.home)
+        self.assertEqual((caught.exception.code, (self.root / setup.SETTINGS).exists()), ("old-claude", False))
+        (self.bin / "claude").unlink()                         # only the editor's own copy: nothing to compare with
+        with mock.patch.dict(run.PLACES, {"claude": ()}): setup.hooks_apply(self.root, self.store.home)
+        self.claude(version="2.1.334")
+        setup.hooks_apply(self.root, self.store.home, remove=True)            # removing always works
 
     def test_where_settings_live(self):
         self.assertEqual(setup.settings_root(self.root), self.root)

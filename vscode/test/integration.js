@@ -25,6 +25,8 @@ async function run() {
 
   // The page's own script must run under its content security policy and report back.
   let drawn = 0;
+  const mistakes = [];
+  host.calls['page-error'] = ({message}) => { mistakes.push(message); };
   const ready = host.calls.ready;
   host.calls.ready = (...args) => { drawn++; return ready(...args); };
   await commands.executeCommand('sessionWatch.open');
@@ -57,6 +59,8 @@ async function run() {
   await vscode.window.tabGroups.close(tabs());
   await commands.executeCommand('sessionWatch.open');
   await until('the page again', () => drawn === 2);
+  for (const c of ['setup', 'gateway', 'open']) { await commands.executeCommand('sessionWatch.' + c, c === 'open' ? A : undefined); await later(1200); }       // every tab, now with data
+  assert.deepEqual(mistakes, []);
   console.log(`window test passed: VS Code ${vscode.version}, extension ${ext.packageJSON.version}`);
 }
 module.exports = {run};

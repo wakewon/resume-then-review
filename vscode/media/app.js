@@ -71,6 +71,10 @@ const sessionOf = id => view()?.sessions.find(x => x.session === id);
 const nameOf = x => x.title || '会话 ' + x.session.slice(0, 8);
 const short = p => { const home = S.host?.userHome; return home && p.startsWith(home) ? '~' + p.slice(home.length) : p; };
 
+// A mistake in this page must not fail silently: it goes to the extension's log.
+addEventListener('error', e => vs.postMessage({call: 'page-error', args: {message: `${e.message} (${e.lineno}:${e.colno})`}, seq: 0}));
+addEventListener('unhandledrejection', e => vs.postMessage({call: 'page-error', args: {message: String(e.reason?.stack || e.reason)}, seq: 0}));
+
 let seq = 0;
 const waiting = new Map();
 const call = (name, args = {}) => new Promise((resolve, reject) => {

@@ -60,7 +60,7 @@
     'no-incident': '当前没有等待恢复的额度上限。', marker: '还没有可以送审的完成结果。', busy: '会话还在工作，请等它空闲。', changed: '完成之后文件又变了，请让 Claude 重新给出完成行。', claimed: '另一个窗口已经在处理。',
     'not-running': '这一步已经结束。', 'not-managed': '这个会话没有开启自动续跑。', open: '会话还在别处打开着。', quota: '额度还没恢复。',
     'no-claude': '找不到 Claude Code 命令行程序 claude。', 'no-codex': '找不到 Codex 命令行程序 codex。', login: d => (d.client === 'codex' ? 'Codex' : 'Claude Code') + ' 还没有登录。', 'run-login': 'Claude Code 在后台运行时没有可用的登录。请在终端运行 claude 确认登录；登录正常的话，可能是新版本的后台模式不再使用订阅登录', paid: '套餐额度又用完了，再继续会用到付费额度，所以先停下，等重置后再继续',
-    'old-claude': 'Claude Code 版本过旧，自动续跑需要 2.1.301 或更新。',
+    'old-claude': 'Claude Code 版本过旧，需要 2.1.335 或更新。请先在终端运行 claude update。',
     'client-timeout': '官方程序没有及时响应。', 'client-start': '官方程序启动失败。', 'client-failed': 'Claude Code 异常退出。', 'no-list': 'Claude Code 没有返回会话列表。',
     'usage-failed': '没有读到额度。', 'usage-model-call': '这个版本的 Claude Code 读额度会消耗额度，已停用读取。', 'usage-format': '额度报告的格式变了，暂时识别不了。', 'too-soon': '刚刚读过，请 30 秒后再试。',
     credential: d => `审阅材料里像是有密钥：${d.file || ''}`, isolation: '这台机器上的 Codex 不能只限定在审阅包内读取，为安全起见没有送审。', verdict: 'Codex 没有给出可用的结论。', 'codex-queue': 'Codex 没有接收排队消息。',
@@ -105,7 +105,7 @@
 
   // Registered for a session that has not begun: created here, never seen by a hook, not running.
   const running = x => x.runs.find(r => r.action === 'resume' && ['claimed', 'dispatching'].includes(r.status));
-  const stateText = x => !x.enabled ? '已停止跟踪' : running(x) ? '自动续跑中' : PRESENCE[x.presence];
+  const stateText = x => !x.enabled ? '已停止跟踪' : running(x) ? '自动续跑中' : unstarted(x) ? '新会话' : PRESENCE[x.presence];
   const unstarted = x => x.phase === 'enrolled' && !x.heard && !['busy', 'idle'].includes(x.presence);
   function openText(g, x) {
     if (g.note && !QUIET_NOTES.includes(g.note.code)) return noteText(g.note);

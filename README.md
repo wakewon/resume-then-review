@@ -10,7 +10,7 @@ Claude Code 会话遇到额度上限时，等额度重置后接着做；目标�
 
 ## 开始使用
 
-需要 VS Code 1.95、Python 3.10、Claude Code 2.1.301 或更新的版本，以及 Codex 命令行（ChatGPT 桌面版自带）。
+需要 VS Code 1.95、Python 3.10、Claude Code 2.1.335 或更新的版本，以及 Codex 命令行（ChatGPT 桌面版自带）。
 
 1. 生成安装包：在仓库里运行 `python3 build_vsix.py`，得到 `local_assets/resume-then-review-0.5.0.vsix`。
 2. 在 VS Code 的扩展页右上角菜单里选「从 VSIX 安装」，选中这个文件。

@@ -251,6 +251,7 @@ async function activate(context) {
 
   const calls = {
     ready: () => publish(),
+    'page-error': ({message}) => log.error('page: ' + String(message).slice(0, 1000)),
     look: () => fresh(),
     async batch({items}) {                    // several changes, one look at the end; says which ones failed
       const failed = [];

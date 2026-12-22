@@ -8,7 +8,7 @@ import watch_core as core
 from watch_core import GRACE, Problem, atomic, gate, h, j, new_id, sid
 
 P = pathlib.Path
-MIN_CLAUDE = (2, 1, 301)            # first version whose in-place wait for a usage limit can be bounded
+MIN_CLAUDE = (2, 1, 335)            # knows every hook event used here; older ones open a settings warning for the unknown ones
 STOP = threading.Event()            # set when this process is asked to end
 RUN_SECONDS, REVIEW_SECONDS = 3 * 3600, 1200
 PLACES = {"claude": ("~/.local/bin/claude", "~/.claude/local/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"),
@@ -287,7 +287,7 @@ def run_claude(store, s, token, argv, cwd, text, seconds, stopping=None, stderr=
 
 
 def need_claude():
-    if client_version("claude") < MIN_CLAUDE: raise Problem("old-claude", "automatic runs need Claude Code 2.1.301 or later")
+    if client_version("claude") < MIN_CLAUDE: raise Problem("old-claude", "Claude Code 2.1.335 or later is needed")
 
 
 def resume(store, s, live=True):

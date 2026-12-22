@@ -133,6 +133,10 @@ def hooks_plan(folder, home, remove=False):
 
 def hooks_apply(folder, home, remove=False, expect=None):
     plan = hooks_plan(folder, home, remove)
+    if not remove:
+        try: version = run.client_version("claude")
+        except Problem: version = ()                 # perhaps only the editor's own copy is installed
+        if version and version < run.MIN_CLAUDE: raise Problem("old-claude", "Claude Code 2.1.335 or later is needed")
     if expect is not None and plan["expect"] != expect: raise Problem("settings-changed", "the project settings changed in the meantime; look at them again")
     file, home = P(plan["file"]), P(home).expanduser().resolve()
     if plan["changed"]:
