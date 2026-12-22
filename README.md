@@ -1,8 +1,26 @@
-# Session Watch 0.3：Claude 额度恢复与整会话终审
+# Session Watch 0.4 · Claude 额度恢复与整会话终审
 
 这是一个**本地 Python 工具**，不替换 Claude Code、不注入 VS Code 内部通信、不碰订阅凭据。Python 3.10+，无第三方 Python 包。附带的是隔离开发版；先用玩具项目验收，**不要直接接论文或正在运行的会话**。
 
-## 0.3：自定义网关与独立鉴权
+## 0.4 本地 VS Code 管理台
+
+在 VS Code 活动栏点击钟表，或按 `⌘⇧P` 搜索 `Session Watch`，选择「打开管理台」。扩展在受信任的本机窗口运行，调用 `~/.local/bin/session-watch`。正式库为 `~/.local/state/session-watch`，示例库为 `~/.local/state/session-watch-toy`。右上角的下拉框切换状态库。网关设置在两个库之间共用。
+
+1. **判断网关**　填入纯 HTTPS 基础地址、请求协议、认证方式和模型。勾选「测试通过后，在新启动的监控中启用完成判断」，点击「保存并测试」。第一次会出现 VS Code 密码框。密钥仅保存在 [SecretStorage](https://code.visualstudio.com/api/references/vscode-api#SecretStorage)，不写入项目、Webview 或命令参数。终端导出的密钥不会自动导入扩展。更换协议、端点或认证方式后需要重新绑定。只有测试样例返回 `COMPLETE` 才会启用。
+2. **接入项目**　选择示例项目或自己的受信任目录，在写入前确认本地 Hook 的路径。已有设置按事件合并。若遇到冲突、注释或无效 JSON，工具停止写入。为新会话指定项目内的目标文件。观察模式可复制 `WATCH_PICK` 消息，在目标会话里发送后点击「查找会话」。托管模式只创建新 UUID，首次检查和自动恢复均使用 Haiku。
+3. **会话管理**　登记后先用「模拟检查」，再决定是否「启动监控」。监控每 30 秒检查一次，关闭管理台标签页后仍会继续，关闭该 VS Code 窗口后停止。每个窗口只管理自己启动的监控。停止监控不会取消已经发出的请求。面板还可查看事件、登记外部作业、根据官方提示登记重置时间、打开只读审阅结果或停用登记。网关判断只在终审前使用。
+
+扩展源码和开发测试见 [vscode/](vscode/README.md)。无第三方运行时依赖，运行 `cd vscode && npm test` 检查参数、密钥隔离和 Hook 合并。安装相同版本的 Python 程序后，可用 `vsce package --no-dependencies --allow-missing-repository --skip-license` 生成 VSIX，在 VS Code 中执行「从 VSIX 安装」。
+
+### 本版行为变化
+
+- Anthropic 判断器默认允许 1024 个输出 token，OpenAI 兼容接口默认 256。可用 `--judge-max-tokens` 调整为 16 到 4096。思考型模型的回复有时以 `thinking` 或 `redacted_thinking` 开头。程序只读取正常结束后的唯一最终文本块，仍会拒绝截断、工具调用、多条答案和非预期标签。[Anthropic 的结束原因说明](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons)解释了 `max_tokens` 截断。
+- 官方密钥变量按供应商隔离，网关专用变量不能用于内置官方端点。错误会区分 HTML、流式响应、协议错配、输出截断和无有效标签，不回显响应正文。
+- 无界面托管运行和自动恢复须收到同一会话的成功结果、非空回复和正常退出，才接受本次完成标记。手动重试或原生停止等待后，不再按旧定时自动恢复。原生停止等待后，仅在确认新的官方重置时间后恢复资格。
+- 可在 `enroll --mode managed` 时添加 `--claude-model haiku`，将同一个模型用于启动和恢复。原来的 `--haiku-model` 只配置判断器。
+- 验收项使用 `exact_line` 时必须匹配完整的一行，适用于行数等精确数值。`contains` 继续按子串匹配。示例已改为 `exact_line`，`ROWS: 30` 无法通过 `ROWS: 3` 的检查。已登记的目标保留冻结时的语义。
+
+## 自定义网关与独立鉴权
 
 这是**仅用于完成判断的小模型**。它不会接管 Claude Code 登录、额度恢复或 Codex 终审。默认不开启；旧版 `--haiku-model` 仍指向官方 Anthropic Messages API。升级时停掉旧 watcher，**一并替换 `watch.py` 与 `judge_gateway.py`**；原状态目录和项目 hook 可保留，只要 `watch.py` 还在原路径。不需要重建会话。参考 [AiTranslate 的请求构造](https://github.com/wakewon/AiTranslate/blob/main/main.js#L534-L575)，请求协议、完整端点、鉴权方式和可选入参独立配置；不照搬它的多 Key 随机选取。
 
@@ -53,7 +71,7 @@ python $watch --home $db watch $id --live --judge-provider openai --judge-base-u
 | 整会话完成后审阅 | 默认正常完成并持续空闲 600 秒、状态可信、后台与项目外登记任务均为空，冻结证据后自动调只读 Codex CLI。可选择 GUI Queue 自动提交，或导出 Dot/GUI 审阅包 | GUI 接收/运行仍需验证；外部脚本没有已确认的公共 Dot 启动接口，Dot 模式只准备包，不会假装已启动审阅 |
 | 范围和时限 | 每条 UUID 手工登记、独立 goal、默认 48 小时；一次审阅认领/一次恢复认领。活动、异常或证据变化会撤销待审资格 | 到期限制的是本工具；不关闭用户已有会话、不停外部计算。无法改变已经打开的 VS Code 自己的原生自动续跑设置 |
 
-**我建议的顺序：**先在你原用的 VS Code 面板做观察与终审，默认 `cli` 触发实盘 Codex，结果可以在桌面继续追问；另开一个由工具独占的玩具 CLI 会话验额度恢复；它不与现有面板争抢同一 ID。等桌面实测稳定，再选 `gui-queue` 作为自动审阅入口。Dot 目前更适合做你能直接找得到的独立复核，不是这个本地工具已经能自动叫起的服务。
+建议先在示例项目测试观察和终审，再用全新托管会话验证额度恢复。已有 VS Code 会话只使用观察模式。
 
 ## 0. 先跑离线测试
 
@@ -116,7 +134,7 @@ WATCH_COMPLETE {"goal":"toy","checks":["row_count"]}
 
 ```powershell
 $id = python $watch --home $db new-id
-python $watch --home $db enroll $id --workspace . --goal goal.json --mode managed --review cli --all-external-jobs-tracked
+python $watch --home $db enroll $id --workspace . --goal goal.json --mode managed --claude-model haiku --review cli --all-external-jobs-tracked
 python $watch --home $db run-owned $id --new --headless --prompt "读玩具证据，按 goal.json 只读核查。不要启动任何作业；完全结束才给 WATCH_COMPLETE 标记。"
 ```
 
@@ -134,7 +152,7 @@ python $watch --home $db arm-reset $id --kind 5h --time "<官方显示的 ISO �
 
 - `reviewed` 只是收到了终审结果；`queued_unverified` / `handoff_ready` 不是终审已跑。缺失状态、空输出、限额或出错一律不当成成功。SQLite 对部署在同一台电脑同一目录的 worker 原子认领；不把同一个状态目录放网盘或开两台电脑共同监督。崩溃造成的 `claimed/dispatching/uncertain` 不自动重试。请人工检查工具状态和原会话；不把旧 ID 随意重新登记。观察模式无法担保其他窗口/远端上偷偷发起的任务被看到，不给跨客户端恰好一次承诺。
 - **停用：**`python $watch --home $db disable $id`，Ctrl+C 停 watcher，待自己拥有的已发起动作结束；这不会取消已经发出去的队列消息。撤掉这个玩具项目中生成的 hook 条目，再开新测试会话核对。状态目录可保留供审计或手动移走；它含冻结证据与最后回复，**不要提交或共享**。无全局配置可回滚。
-- **测试 VM：**Linux x86_64、Python 3.12.16、Codex CLI 0.172.0-alpha.2；本机无 Claude CLI、无 VS Code GUI。这个版本的 53 项离线测试可在仓库根目录用 `python -B -m unittest -v` 复现；前期探针与测试日志不纳入仓库。真实 Codex 只在空认证临时 home 尝试，受该 VM 的 bubblewrap socket 检查阻断在创建会话前，无可用模型裁决。未花额度、未装软件、未修改系统计划任务。GUI Queue、VS Code hook 字段、订阅窗口自然重置和正式客户端续跑，都还需要用户环境实测。
+- **0.4 验证环境**　macOS arm64、Python 3.12.16 和 3.15.2、Claude Code 2.1.355、VS Code 1.150.0。两版 Python 各通过 63 项测试。另有 6 项扩展单元测试及 VS Code 窗口内命令测试。实测包括 Haiku 托管只读会话、CLI Hook、示例网关和一次性审阅包生成。订阅额度恢复通过模拟覆盖，未故意耗尽额度。真实 VS Code Claude 面板的会话发现、GUI Queue 投递和 Dot 消费仍待单独验收。
 
 ### 公开依据
 

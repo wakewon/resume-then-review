@@ -32,6 +32,49 @@ class Wire:
     def read(self,n): return self.body[:n]
 
 class GatewayTests(unittest.TestCase):
+    def test_thinking_haiku_and_output_limit(self):
+        thought = {"type": "thinking", "thinking": "private"}
+        truncated = {"stop_reason": "max_tokens", "content": [thought], "usage": {"output_tokens": 96}}
+        cfg = g.configure("claude-haiku-5-5", base="https://g.invalid/v1", auth="bearer")
+        env = {"WATCH_GATEWAY_API_KEY": "fixture"}
+        wire = Wire(truncated)
+        with self.assertRaisesRegex(g.GatewayError, "--judge-max-tokens"):
+            g.classify(cfg, g.SMOKE, env, wire.builder)
+        self.assertEqual(len(wire.requests), 1)
+        self.assertEqual(json.loads(wire.requests[0][0].data)["max_tokens"], 1024)
+        for kind in ("thinking", "redacted_thinking"):
+            for label in ("COMPLETE", "PARTIAL", "UNKNOWN"):
+                parts = [{"type": kind}, {"type": "text", "text": label}]
+                self.assertEqual(g.classify(cfg, g.SMOKE, env, Wire(AN | {"content": parts}).builder), label)
+        for parts in ([thought], [AN["content"][0]] * 2, [{"type":"tool_use"}, *AN["content"]],
+                      [*AN["content"], thought], [None], [{"type":"text","text":"COMPLETE plus more"}]):
+            with self.assertRaises(g.GatewayError):
+                g.classify(cfg, g.SMOKE, env, Wire(AN | {"content": parts}).builder)
+        for value in (0, 15, 4097, "1024", True):
+            with self.assertRaises(g.GatewayError):
+                g.configure("m", max_tokens=value)
+        wire = Wire(AN)
+        g.classify(g.configure("m", max_tokens=2048), g.SMOKE, {"WATCH_HAIKU_API_KEY": "fixture"}, wire.builder)
+        self.assertEqual(json.loads(wire.requests[0][0].data)["max_tokens"], 2048)
+
+    def test_official_credentials_bound_to_services(self):
+        for provider, wrong in (("openai","WATCH_HAIKU_API_KEY"), ("anthropic","WATCH_OPENAI_API_KEY"),
+                                ("openai","WATCH_GATEWAY_API_KEY"), ("anthropic","WATCH_GATEWAY_API_KEY")):
+            for args in (dict(key_name=wrong), dict(header_env=["X-Extra="+wrong]), dict(query_env=["sig="+wrong])):
+                with self.subTest(provider=provider, args=args), self.assertRaises(g.GatewayError):
+                    g.configure("m", provider, **args)
+
+    def test_diagnostics_explain_protocol_without_echoing_data(self):
+        for raw, hint in ((b"<html>private</html>", "HTML"), (b"data: private", "stream"),
+                          (b"private", "JSON"), (b'{"error":"private"}', "error payload"),
+                          (json.dumps(OA).encode(), "Chat Completions"),
+                          (b'{"stop_reason":"private"}', "stop_reason")):
+            with self.assertRaisesRegex(g.GatewayError, hint) as ctx:
+                g.parse_response("anthropic", raw)
+            self.assertNotIn("private", str(ctx.exception))
+        with self.assertRaisesRegex(g.GatewayError, "Markdown"):
+            g.configure("m", base="[https://g.invalid](https://g.invalid)")
+
     def test_base_rules_and_exact_route(self):
         self.assertEqual(g.configure("org/haiku","anthropic",base="https://g.invalid/anthropic").url,
                          "https://g.invalid/anthropic/v1/messages")

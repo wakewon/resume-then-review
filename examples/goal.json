@@ -5,7 +5,7 @@
     "row_count": {
       "description": "检查已有证据显示恰好三行",
       "path": "proof.md",
-      "contains": "ROWS: 3"
+      "exact_line": "ROWS: 3"
     }
   },
   "review_files": ["notes.md"]

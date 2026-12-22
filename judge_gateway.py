@@ -1,5 +1,6 @@
 """Explicit, opt-in HTTP gateway adapters for the completion veto."""
 from dataclasses import dataclass
+from http.client import HTTPException
 import ipaddress
 import json
 import os
@@ -30,6 +31,8 @@ class GatewayError(RuntimeError):
     """Only sanitized diagnostic messages belong here."""
 
 def _url(value, allow_loopback_http):
+    if isinstance(value, str) and value.startswith("[") and "](" in value:
+        raise GatewayError("Paste a plain HTTPS URL without Markdown link formatting.")
     try:
         if not isinstance(value,str) or not value or any(ch.isspace() or ord(ch)<32 for ch in value):
             raise ValueError
@@ -50,11 +53,14 @@ def _url(value, allow_loopback_http):
         raise GatewayError("Use an HTTPS URL without credentials, query, or fragment; HTTP is opt-in and loopback-only.") from None
     return s
 
-def env_name(name, official):
+def env_name(name, official_provider):
     if not isinstance(name,str) or (name not in KEYS and not re.fullmatch(r"WATCH_JUDGE_[A-Z0-9_]{1,72}",name)):
         raise GatewayError("Use a dedicated WATCH_JUDGE_* environment variable for a custom credential.")
-    if not official and name in {"WATCH_HAIKU_API_KEY","WATCH_OPENAI_API_KEY"}:
-        raise GatewayError("Official endpoint keys cannot be sent to a custom gateway; use a gateway key.")
+    owner = {"WATCH_HAIKU_API_KEY": "anthropic", "WATCH_OPENAI_API_KEY": "openai"}.get(name)
+    if owner and owner != official_provider:
+        raise GatewayError("This credential is reserved for a different provider. Use a dedicated gateway key.")
+    if official_provider and name == "WATCH_GATEWAY_API_KEY":
+        raise GatewayError("Specify your custom gateway URL before using its dedicated key.")
     return name
 
 def header_name(name):
@@ -93,10 +99,11 @@ class Config:
     extra_headers: tuple
     query_values: tuple
     query_envs: tuple
+    max_tokens: int
 
 def configure(model, provider="anthropic", base=None, url=None, auth=None, key_name=None,
               allow_loopback_http=False, token_field=None, *, custom_header=None,
-              auth_prefix=None, query_key_name=None, header_env=(), query=(), query_env=()):
+              auth_prefix=None, query_key_name=None, header_env=(), query=(), query_env=(), max_tokens=None):
     if provider not in OFFICIAL: raise GatewayError("Unsupported judge provider.")
     if not isinstance(model,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,199}",model):
         raise GatewayError("Supply a valid gateway model ID using --judge-model.")
@@ -112,6 +119,11 @@ def configure(model, provider="anthropic", base=None, url=None, auth=None, key_n
     s=_url(url,allow_loopback_http)
     if not s.path or s.path=="/": raise GatewayError("Use --judge-url for a complete endpoint, or --judge-base-url for a base.")
     official=url==OFFICIAL[provider]
+    official_provider = provider if official else None
+    if max_tokens is None:
+        max_tokens = 1024 if provider == "anthropic" else 256
+    if type(max_tokens) is not int or not 16 <= max_tokens <= 4096:
+        raise GatewayError("Judge output limit must be between 16 and 4096 tokens.")
     auth=auth or ("x-api-key" if provider=="anthropic" else "bearer")
     if auth not in AUTH_MODES: raise GatewayError("Unsupported judge auth mode.")
     if auth=="none" and key_name: raise GatewayError("Manual/no automatic auth cannot also specify a primary key.")
@@ -132,7 +144,7 @@ def configure(model, provider="anthropic", base=None, url=None, auth=None, key_n
         if not key_name:
             key_name=({"anthropic":"WATCH_HAIKU_API_KEY","openai":"WATCH_OPENAI_API_KEY"}[provider]
                       if official else "WATCH_GATEWAY_API_KEY")
-        key_name=env_name(key_name,official)
+        key_name=env_name(key_name,official_provider)
     seen_h={h_name.lower()} if h_name else set()
     seen_q={q_name.lower()} if q_name else set()
     extra_h, q_values, q_envs=[],[],[]
@@ -143,7 +155,7 @@ def configure(model, provider="anthropic", base=None, url=None, auth=None, key_n
         key=header_name(key)
         if key.lower() in seen_h: raise GatewayError("Duplicate custom header or auth header.")
         seen_h.add(key.lower())
-        extra_h.append((key,env_name(value,official)))
+        extra_h.append((key,env_name(value,official_provider)))
     for extra,dest,is_secret in ((query,q_values,False),(query_env,q_envs,True)):
         for x in extra:
             key,value=entry(x)
@@ -152,12 +164,12 @@ def configure(model, provider="anthropic", base=None, url=None, auth=None, key_n
             seen_q.add(key.lower())
             if not is_secret and re.search(r"key|token|secret|credential|pass|signature|auth|cookie|(^|_)sig($|_)",key,re.I):
                 raise GatewayError("Use --judge-query-env for a secret-like query parameter.")
-            dest.append((key,env_name(value,official) if is_secret else safe_value(value,512,spaces=True)))
+            dest.append((key,env_name(value,official_provider) if is_secret else safe_value(value,512,spaces=True)))
     if provider!="openai" and token_field is not None: raise GatewayError("The token field option is OpenAI-only.")
     if token_field is not None and token_field not in ("max_tokens","max_completion_tokens"):
         raise GatewayError("Unsupported OpenAI token field.")
     return Config(provider,model,url,auth,key_name,token_field or "max_completion_tokens",
-                  h_name,prefix,q_name,tuple(extra_h),tuple(q_values),tuple(q_envs))
+                  h_name,prefix,q_name,tuple(extra_h),tuple(q_values),tuple(q_envs),max_tokens)
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs): return None
@@ -182,9 +194,9 @@ def classify(conf,payload,env=None,build_opener=urllib.request.build_opener):
     user={"role":"user","content":json.dumps(data,ensure_ascii=False)}
     if conf.provider=="anthropic":
         headers["anthropic-version"]="2023-06-01"
-        body={"model":conf.model,"max_tokens":96,"system":SYSTEM,"messages":[user]}
+        body={"model":conf.model,"max_tokens":conf.max_tokens,"system":SYSTEM,"messages":[user]}
     else:
-        body={"model":conf.model,conf.token_field:256,"stream":False,
+        body={"model":conf.model,conf.token_field:conf.max_tokens,"stream":False,
               "messages":[{"role":"system","content":SYSTEM},user]}
     req=urllib.request.Request(target,data=json.dumps(body,ensure_ascii=False).encode("utf-8"),
                                headers=headers,method="POST")
@@ -197,31 +209,65 @@ def classify(conf,payload,env=None,build_opener=urllib.request.build_opener):
         code=ex.code
         ex.close()
         raise GatewayError(f"Judge endpoint returned HTTP {code}; no retry or redirect.") from None
-    except (OSError,ValueError):
+    except (OSError,ValueError,HTTPException):
         raise GatewayError("Judge endpoint connection or TLS failed; no retry.") from None
     if len(raw)>MAX_RESPONSE: raise GatewayError("Judge response too large.")
+    return parse_response(conf.provider, raw)
+
+
+def parse_response(provider, raw):
+    """Never include untrusted response fields, text, URLs or headers in diagnostics."""
+    if raw.lstrip().startswith(b"<"):
+        raise GatewayError("Judge returned HTML. Check the API base URL and gateway login page.")
+    if raw.lstrip().startswith((b"event:", b"data:")):
+        raise GatewayError("Judge returned an event stream. Configure a non-streaming endpoint.")
     try:
-        obj=json.loads(raw)
-        if conf.provider=="anthropic":
-            if obj.get("stop_reason")!="end_turn": raise ValueError
-            parts=obj["content"]
-            if not isinstance(parts,list) or len(parts)!=1 or parts[0].get("type")!="text": raise ValueError
-            answer=parts[0]["text"]
-        else:
-            choices=obj["choices"]
-            if not isinstance(choices,list) or len(choices)!=1 or choices[0].get("finish_reason")!="stop":
-                raise ValueError
-            msg=choices[0]["message"]
-            if msg.get("refusal") or msg.get("tool_calls") or msg.get("function_call"): raise ValueError
-            answer=msg["content"]
-        if not isinstance(answer,str) or answer.strip() not in ("COMPLETE","PARTIAL","UNKNOWN"): raise ValueError
-        return answer.strip()
-    except (ValueError,KeyError,TypeError,AttributeError):
-        raise GatewayError("Judge response was incomplete or not a valid completion label.") from None
+        obj = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise GatewayError("Judge response is not valid JSON. Check the API endpoint.") from None
+    if not isinstance(obj, dict) or obj.get("error") is not None or obj.get("type") == "error":
+        raise GatewayError("Judge returned an error payload despite HTTP success. Check model and authentication.")
+    if provider == "anthropic":
+        if "choices" in obj:
+            raise GatewayError("Received Chat Completions JSON. Check --judge-provider openai and the endpoint.")
+        if obj.get("stop_reason") == "max_tokens":
+            raise GatewayError("Anthropic max_tokens truncated the reply. Increase --judge-max-tokens.")
+        if obj.get("stop_reason") != "end_turn":
+            raise GatewayError("Anthropic stop_reason is missing or not end_turn. Verify Messages compatibility.")
+        parts = obj.get("content")
+        if not isinstance(parts, list) or not parts:
+            raise GatewayError("Anthropic response has no content blocks.")
+        # A thinking model can prepend private reasoning. Only its final text counts.
+        for part in parts[:-1]:
+            if not isinstance(part, dict) or part.get("type") not in ("thinking", "redacted_thinking"):
+                raise GatewayError("Expected one final text block. Multiple answers or tool calls are not accepted.")
+        final = parts[-1]
+        if not isinstance(final, dict) or final.get("type") != "text":
+            raise GatewayError("Anthropic response has no final text block. Check the model and token limit.")
+        answer = final.get("text")
+    else:
+        if "stop_reason" in obj:
+            raise GatewayError("Received Messages JSON. Check --judge-provider anthropic and the endpoint.")
+        choices = obj.get("choices")
+        if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+            raise GatewayError("Expected one Chat Completions choice. Check the API endpoint.")
+        choice = choices[0]
+        if choice.get("finish_reason") == "length":
+            raise GatewayError("Chat Completions truncated the reply. Increase --judge-max-tokens.")
+        if choice.get("finish_reason") != "stop":
+            raise GatewayError("Chat Completions finish_reason is missing or not stop.")
+        msg = choice.get("message")
+        if not isinstance(msg, dict) or any(msg.get(k) for k in ("refusal","tool_calls","function_call")):
+            raise GatewayError("Judge refused, requested tools or returned an invalid message.")
+        answer = msg.get("content")
+    if not isinstance(answer, str) or answer.strip() not in ("COMPLETE", "PARTIAL", "UNKNOWN"):
+        raise GatewayError("Expected exactly COMPLETE, PARTIAL or UNKNOWN in the final answer.")
+    return answer.strip()
 
 def add_args(parser):
     a=parser.add_argument_group("optional completion-only judge (never resumes Claude)")
     a.add_argument("--judge-model",help="gateway or provider model ID")
+    a.add_argument("--judge-max-tokens",type=int,help="output budget including reasoning (16-4096)")
     a.add_argument("--haiku-model",help="legacy option for the official Anthropic endpoint")
     a.add_argument("--judge-provider",choices=("anthropic","openai"))
     where=a.add_mutually_exclusive_group()
@@ -242,7 +288,7 @@ def from_args(a, required=False):
     model=a.judge_model or a.haiku_model
     extras=(a.judge_provider,a.judge_base_url,a.judge_url,a.judge_auth,a.judge_key_env,
             a.allow_loopback_http,a.judge_openai_token_field,a.judge_auth_header,a.judge_auth_prefix,
-            a.judge_query_key_name,a.judge_header_env,a.judge_query,a.judge_query_env)
+            a.judge_query_key_name,a.judge_header_env,a.judge_query,a.judge_query_env,a.judge_max_tokens is not None)
     if a.haiku_model and (a.judge_model or any(extras)):
         raise GatewayError("--haiku-model is only for the original Anthropic endpoint; use --judge-model for custom options.")
     if not model:
@@ -252,4 +298,4 @@ def from_args(a, required=False):
                      a.judge_auth,a.judge_key_env,a.allow_loopback_http,a.judge_openai_token_field,
                      custom_header=a.judge_auth_header,auth_prefix=a.judge_auth_prefix,
                      query_key_name=a.judge_query_key_name,header_env=a.judge_header_env,
-                     query=a.judge_query,query_env=a.judge_query_env)
+                     query=a.judge_query,query_env=a.judge_query_env,max_tokens=a.judge_max_tokens)

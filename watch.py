@@ -77,8 +77,12 @@ def normalized_goal(path, root):
     if not (isinstance(d["goal"],str) and 1<=len(d["goal"])<=8000): raise ValueError("bad goal")
     if not isinstance(d["criteria"],dict) or not 1<=len(d["criteria"])<=25: raise ValueError("bad criteria")
     for k,v in d["criteria"].items():
-        if not LABEL.fullmatch(k) or set(v)!={"description","path","contains"}: raise ValueError("bad criterion")
+        if not LABEL.fullmatch(k) or not isinstance(v,dict) or set(v) not in (
+                {"description","path","contains"}, {"description","path","exact_line"}):
+            raise ValueError("bad criterion")
         if any(not isinstance(v[t],str) or not 1<=len(v[t])<=2000 for t in v): raise ValueError("bad criterion text")
+        if "exact_line" in v and v["exact_line"].splitlines()!=[v["exact_line"]]:
+            raise ValueError("exact_line must be one line")
         relative(root,v["path"])
     if not isinstance(d["review_files"],list) or len(d["review_files"])>40: raise ValueError("bad file list")
     for f in d["review_files"]: relative(root,f)
@@ -134,10 +138,14 @@ class Store:
     def _event(self,c,s,n,t,detail):
         c.execute("insert into events(sid,ts,event,detail) values(?,?,?,?)",(s,t,n,j(detail)))
 
-    def enroll(self,s,root,goal,mode,review,idle,hours,external,require_close,gui_thread=None):
-        s=sid(s); root=P(root).resolve(); goal=normalized_goal(P(goal),root)
+    def enroll(self,s,root,goal,mode,review,idle,hours,external,require_close,gui_thread=None,claude_model=None):
+        s=sid(s); root=P(root).resolve(); goal_path=P(goal)
+        goal=normalized_goal(goal_path,root)
+        goal_file=os.path.relpath(goal_path.resolve(),root) if goal_path.resolve().is_relative_to(root) else None
         if not root.is_dir(): raise ValueError("workspace does not exist")
         if not (1<=hours<=168 and idle>=60): raise ValueError("bad idle or deadline")
+        if claude_model is not None and (mode!="managed" or not LABEL.fullmatch(claude_model)):
+            raise ValueError("use a Claude model alias or ID with managed mode")
         if review=="gui-queue":
             if not gui_thread: raise ValueError("gui-queue requires an explicitly identified read-only reviewer thread")
             gui_thread=sid(gui_thread)
@@ -145,6 +153,7 @@ class Store:
             raise ValueError("gui thread is only for gui-queue")
         t=self.clock()
         d=dict(root=str(root),goal=goal,mode=mode,review=review,idle=idle,deadline=t+hours*3600,
+               claude_model=claude_model,pending_result=False,goal_file=goal_file,
                last=t,phase="enrolled",candidate=None,incident=None,external=external,
                jobs={},quota_signals={},completed_once=False,last_recovery=None,gui_thread=gui_thread,host="unknown",lease=None,conflict=False,require_close=require_close,enabled=True)
         with self.tx() as c:
@@ -232,6 +241,8 @@ class Store:
                         inc["reset_observed"]=t
                         d["last_recovery"]={"status":"native_waiting_after_sleep","at":utc(t)}
                     if k=="quota_auto_resume_disabled":
+                        inc.update(auto_blocked=True,reset_at=None,reset_observed=None,kind=None)
+                        d["quota_signals"]={}
                         d["last_recovery"]={"status":"native_stopped_waiting","at":utc(t)}
                 detail={"type":k}
             elif e in ACTIVE:
@@ -242,7 +253,8 @@ class Store:
                     if e=="PostToolUse":
                         inc["progress"]=True
                         if inc["native_seen"]: d["last_recovery"]={"status":"native_progress_observed","at":utc(t)}
-                    elif (e!="SessionStart" and owner is None):
+                    elif e in ("UserPromptSubmit","PreToolUse") and not inc["native_seen"]:
+                        # Interactive input from our own child still counts as a new attempt.
                         inc["manual_attempt"]=True
                 d["phase"]="active"
             elif e=="Interrupt":
@@ -255,10 +267,10 @@ class Store:
                 d["phase"]="quota" if k=="rate_limit" else "error"
                 if k=="rate_limit":
                     inc=d["incident"]
-                    if inc is None or inc.get("progress"):
+                    if inc is None:
                         inc=dict(id=uuid.uuid4().hex,seen=t,native=None,native_seen=False,
                                  reset_observed=None,reset_at=None,kind=None,manual_attempt=False,progress=False)
-                    elif inc.get("native_seen"):
+                    elif inc.get("native_seen") or inc.get("progress"):
                         # An attempted native restart is not a license to attempt more jobs on a new window.
                         inc["manual_attempt"]=True
                     signals=[(k,a["at"]) for k,a in d["quota_signals"].items()
@@ -277,7 +289,7 @@ class Store:
                 candidate,why=self.goalstop(x,d)
                 d["phase"]="complete_candidate" if candidate else "idle_unfinished"
                 d["candidate"]=None if candidate is None else (candidate|{"since":t,"id":uuid.uuid4().hex})
-                if candidate: d["completed_once"]=True
+                if candidate and not d.get("pending_result"): d["completed_once"]=True
                 d["quota_signals"]={}
                 detail={"reason":why}
             else: # SessionEnd is a hint for VS Code, not authorization to start another process.
@@ -332,6 +344,7 @@ class Store:
             if reset<t or reset<inc["seen"]:
                 raise ValueError("reset time must be future and after incident")
             self._set_rate(inc,kind,reset)
+            inc["auto_blocked"]=False
             return {"reset_utc":utc(reset),"kind":kind,"incident":inc["id"]}
         return self.update(s,"arm-reset-from-official-display",f)
 
@@ -348,24 +361,31 @@ class Store:
         return self.update(s,"job",f)
     def disable(self,s):
         return self.update(s,"disabled",lambda d,t:d.update(enabled=False))
-    def owned(self,s):
+    def owned(self,s,headless=False):
         tok=uuid.uuid4().hex
         def f(d,t):
             if d["mode"]!="managed" or d["lease"] or d["conflict"] or not d["enabled"] or t>=d["deadline"]:
                 raise ValueError("not eligible for a managed launch")
             if d["host"]=="open": raise ValueError("host appeared open")
             if d["incident"]: raise ValueError("quota incident unresolved; use gated recovery or resume manually outside watch")
-            d.update(lease=tok,host="open",phase="active",candidate=None,last=t)
+            d.update(lease=tok,host="open",phase="active",candidate=None,last=t,pending_result=headless)
             return {"lease":tok}
         self.update(s,"owner-start",f)
         return tok
 
-    def release(self,s,tok,known=True):
+    def release(self,s,tok,known=True,success=None):
         def f(d,t):
             if d["lease"]!=tok: raise ValueError("lease mismatch")
+            if d.get("pending_result") and d["candidate"]:
+                if known and success is True:
+                    d["completed_once"]=True
+                else:
+                    d.update(candidate=None,phase="unconfirmed_exit")
+            elif success is False and d["candidate"]:
+                d.update(candidate=None,phase="unconfirmed_exit")
             if not known:
                 return {"process":"unknown; retained lease"}
-            d.update(lease=None,host="closed")
+            d.update(lease=None,host="closed",pending_result=False)
             return {"process":"exited"}
         return self.update(s,"owner-exit",f)
 
@@ -376,6 +396,7 @@ class Store:
         if d["conflict"]: return "unmanaged host observed; no action"
         if not d["external"] or d["jobs"]: return "external jobs unknown or active"
         if action=="review":
+            if d.get("pending_result"): return "waiting for successful Claude result and exit"
             k=d["candidate"]
             if not k or d["phase"]!="complete_candidate" or d["incident"]: return "no validated final completion"
             if d["require_close"] and not (d["host"] in ("ended","closed") and not d["lease"]):
@@ -388,6 +409,8 @@ class Store:
             if d["lease"] or d["host"]!="closed": return "waiting for managed owner to exit"
             if not i or d["phase"]!="quota": return "no unresolved quota stop"
             if i["native_seen"] or i["manual_attempt"] or i["progress"]: return "native/manual start or progress already seen"
+            if i.get("auto_blocked") or (i.get("native")=="quota_auto_resume_disabled" and "auto_blocked" not in i):
+                return "native waiting disabled; confirm a new reset time"
             reset=i["reset_at"] or i["reset_observed"]
             if not reset: return "no trusted reset time or native reset signal"
             if t<reset+180: return "reset/grace period not reached"
@@ -423,7 +446,7 @@ class Store:
             cur=c.execute("update actions set status='dispatching' where id=? and status='claimed'",(q.id,))
             if cur.rowcount!=1: return False
             if q.action=="resume":
-                d.update(lease=q.id,host="open",candidate=None)
+                d.update(lease=q.id,host="open",candidate=None,pending_result=True)
                 self._save(c,q.session,v,d)
             self._event(c,q.session,"dispatch "+q.action,t,{"id":q.id})
             return True
@@ -444,6 +467,10 @@ class Store:
                 actions=c.execute("select id,action,status,ts,body from actions where sid=? order by ts",(k,)).fetchall()
                 q=d["incident"]
                 out.append({"session":k,"mode":d["mode"],"phase":d["phase"],"host":d["host"],"enabled":d["enabled"],
+                            "workspace":d["root"],"review":d["review"],"idle_seconds":d["idle"],
+                            "goal_file":d.get("goal_file"),"checks":sorted(d["goal"]["criteria"]),
+                            "claude_model":d.get("claude_model"),"require_close":d["require_close"],
+                            "all_external_jobs_tracked":d["external"],
                             "deadline":utc(d["deadline"]),"goal":d["goal"]["id"],"jobs":sorted(d["jobs"]),
                             "last_native_recovery":d["last_recovery"],
                             "review_gate":self.eligibility(d,"review",self.clock()),
@@ -471,7 +498,12 @@ def file_bundle(d):
         out[name]=b
     for criterion in specs.values():
         # This is a pre-agreed, machine-verifiable literal, not a scientific judgement.
-        if criterion["contains"] not in out[criterion["path"]].decode("utf-8"):
+        text=out[criterion["path"]].decode("utf-8")
+        if "exact_line" in criterion:
+            matched=criterion["exact_line"] in text.splitlines()
+        else:
+            matched=criterion["contains"] in text
+        if not matched:
             raise ValueError("criterion evidence mismatch")
     return out
 
@@ -540,6 +572,15 @@ def web_judge(model,payload):
     """Backward-compatible adapter for the original official Anthropic endpoint."""
     return gateway.classify(gateway.configure(model),payload)
 
+def valid_result(value, session):
+    return (isinstance(value,dict) and value.get("type")=="result" and
+            value.get("subtype")=="success" and value.get("is_error") is False and
+            value.get("session_id")==session and isinstance(value.get("result"),str)
+            and bool(value["result"].strip()))
+
+def model_args(context):
+    return ["--model",context["claude_model"]] if context.get("claude_model") else []
+
 def tick(store,s,live=False,run=real_run,locate=bin_path,judge=web_judge,model=None):
     s=sid(s); result={}
     for a in ("resume","review"):
@@ -557,16 +598,18 @@ def tick(store,s,live=False,run=real_run,locate=bin_path,judge=web_judge,model=N
                 remain=q.context["deadline"]-store.clock()
                 if remain<1: raise ValueError("deadline reached")
                 # Resume a closed, tool-owned session once; a narrowly scoped continuation, not permission escalation.
-                p=run([cli,"-p","--resume",s,"--permission-mode","default","--tools","Read,Glob,Grep",
+                p=run([cli,"-p","--resume",s,*model_args(q.context),"--permission-mode","default","--tools","Read,Glob,Grep",
                        "--disallowedTools","mcp__*","--max-turns","4","--output-format","json",
                        "--mcp-config",'{"mcpServers":{}}',"--strict-mcp-config",RECOVERY_PROMPT],
                       cwd=root,env=env_for_client({"WATCH_OWNER":q.id}),timeout=min(600,remain))
                 # Official client process returned. No subsequent automatic attempt if rate-limited or uncertain.
-                store.release(s,q.id,known=True)
-                if p.returncode or len(p.stdout)>MAX_IN: raise ValueError("Claude recovery command failed")
-                v=json.loads(p.stdout)
-                if v.get("is_error") is not False or v.get("session_id")!=s:
-                    raise ValueError("no successful response for the intended session")
+                success=False
+                try:
+                    if p.returncode or len(p.stdout)>MAX_IN: raise ValueError("Claude recovery command failed")
+                    success=valid_result(json.loads(p.stdout),s)
+                    if not success: raise ValueError("no successful response for the intended session")
+                finally:
+                    store.release(s,q.id,known=True,success=success)
                 status,detail="recovered",{"session_id":s,"note":"One successful response; not proof of completion"}
             else:
                 packet,data,prompt=archive(store,q)
@@ -679,8 +722,8 @@ def run_stream(store,s,token,deadline,args,root):
                 x=json.loads(raw)
                 if not isinstance(x,dict): raise ValueError("unrecognized official stream-json line")
                 if x.get("type")=="rate_limit_event": store.rate_event(x,s,token)
-                if x.get("type")=="result" and x.get("session_id")==s:
-                    result=x.get("is_error") is False
+                if x.get("type")=="result":
+                    result=valid_result(x,s) if result is None else False
             rc=proc.wait(timeout=max(0.1,min(5,deadline-store.clock())))
             if rc==0 and result is not True: return 1
             return rc
@@ -703,8 +746,8 @@ def run_owned(store,s,new,prompt,allow_existing=False,headless=False):
     if not new and not allow_existing:
         raise ValueError("opening an existing session requires --confirm-only-owner")
     agent_closed(real_run,cli,d["root"],s)
-    tok=store.owned(s)
-    args=[cli,"--permission-mode","default","--session-id" if new else "--resume",s]
+    tok=store.owned(s,headless=headless)
+    args=[cli,"--permission-mode","default","--session-id" if new else "--resume",s,*model_args(d)]
     if headless:
         args+=["-p","--output-format","stream-json","--verbose","--tools","Read,Glob,Grep",
                "--disallowedTools","mcp__*","--max-turns","4","--mcp-config",'{"mcpServers":{}}',"--strict-mcp-config"]
@@ -716,7 +759,7 @@ def run_owned(store,s,new,prompt,allow_existing=False,headless=False):
             # run_stream waits for its owned child on handled failures. Ambiguity retains the lease.
             store.release(s,tok,known=False)
             raise
-        store.release(s,tok,known=True)
+        store.release(s,tok,known=True,success=rc==0)
         return rc
     try:
         proc=subprocess.Popen(args,cwd=d["root"],env=env_for_client({"WATCH_OWNER":tok}))
@@ -727,7 +770,7 @@ def run_owned(store,s,new,prompt,allow_existing=False,headless=False):
     except BaseException:
         store.release(s,tok,known=proc.poll() is not None)
         raise
-    store.release(s,tok,known=True)
+    store.release(s,tok,known=True,success=rc==0)
     return rc
 
 def main():
@@ -737,6 +780,7 @@ def main():
     enroll=sub.add_parser("enroll"); enroll.add_argument("session")
     enroll.add_argument("--workspace",type=P,default=P.cwd()); enroll.add_argument("--goal",type=P,required=True)
     enroll.add_argument("--mode",choices=("observe","managed"),default="observe")
+    enroll.add_argument("--claude-model",help="model for managed Claude launches and recovery, e.g. haiku")
     enroll.add_argument("--review",choices=("cli","dot","gui","gui-queue"),default="cli")
     enroll.add_argument("--gui-thread"); enroll.add_argument("--confirm-gui-review-readonly",action="store_true")
     enroll.add_argument("--idle-seconds",type=int,default=600); enroll.add_argument("--max-hours",type=float,default=48)
@@ -783,7 +827,7 @@ def main():
         if a.review=="gui-queue" and not a.confirm_gui_review_readonly:
             raise ValueError("configure the dedicated GUI reviewer as read-only, then explicitly confirm")
         emit(st.enroll(a.session,a.workspace,a.goal,a.mode,a.review,a.idle_seconds,a.max_hours,
-                       a.all_external_jobs_tracked,a.require_close,a.gui_thread))
+                       a.all_external_jobs_tracked,a.require_close,a.gui_thread,a.claude_model))
     elif a.cmd=="arm-reset": emit(st.arm(a.session,a.kind,timestamp(a.time)))
     elif a.cmd=="status": emit(st.status(a.session))
     elif a.cmd=="picked": emit(st.picked(a.code))
@@ -800,7 +844,9 @@ def main():
             if r!=previous:
                 emit(r); sys.stdout.flush(); previous=r
             if a.cmd=="tick": break
-            record=st.status(a.session)[0]
+            rows=st.status(a.session)
+            if not rows: raise ValueError("session is not enrolled")
+            record=rows[0]
             if not record["enabled"] or st.clock()>=timestamp(record["deadline"]): break
             time.sleep(a.interval)
     return 0

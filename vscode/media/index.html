@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src {{source}}; script-src 'nonce-{{nonce}}'; img-src {{source}};">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="{{css}}">
+<title>Session Watch</title>
+</head>
+<body>
+<main>
+<header>
+  <div class="brand"><svg viewBox="0 0 28 28" aria-hidden="true"><path d="M25 13A11 11 0 1 0 17 24M14 7v7l4 2M21 5l2-2M17 21h2l2-4 2 8 2-4h2"/></svg>Session Watch</div>
+  <div class="row toolbar">
+    <select id="source" aria-label="状态库"><option value="main">正式库</option><option value="demo">示例库</option></select>
+    <button class="subtle icon" id="refresh" title="刷新会话" aria-label="刷新会话"><svg viewBox="0 0 20 20"><path d="M17 9a7 7 0 1 0-1.2 5M17 3v6h-6"/></svg></button>
+  </div>
+</header>
+<nav aria-label="管理台">
+  <button data-tab="sessions" class="selected">会话管理 <span id="count">0</span></button>
+  <button data-tab="setup">接入项目</button>
+  <button data-tab="gateway">判断网关<i id="gatewayDot"></i></button>
+</nav>
+<div id="notice" role="status" hidden><span></span><button class="subtle" id="dismiss" aria-label="关闭提示">×</button></div>
+<div id="progress" hidden>正在处理…</div>
+<section id="sessions">
+  <div id="summary" class="row spread"><span id="scopeTitle"></span><span id="judgeSummary"></span></div>
+  <div id="empty" hidden>
+    <svg viewBox="0 0 172 94" aria-hidden="true"><rect x="15" y="14" rx="10" width="121" height="69"/><path d="M15 32h121M26 23h2m6 0h2m6 0h2M30 46h43M30 58h67M30 70h22"/><circle cx="133" cy="56" r="25"/><path d="M133 42v14l10 6"/></svg>
+    <h2>还没有登记会话</h2>
+    <p>选择项目并安装 Hook，再关联一个 Claude 会话。<br>也可以先在示例库查看已完成的测试。</p>
+    <div class="row center"><button data-go="setup">接入第一个项目</button><button class="secondary" id="demo">查看示例库</button></div>
+  </div>
+  <div class="split" id="sessionLayout" hidden>
+    <div id="list"></div>
+    <article class="box detail">
+      <div class="row spread"><h2 id="goalTitle"></h2><span id="phase" class="tag"></span></div>
+      <div id="location" class="mono path"></div><div id="uuid" class="mono path"></div>
+      <div class="row actions">
+        <button id="launch">启动 Haiku</button><button id="start">启动监控</button><button id="dry" class="secondary">模拟检查</button>
+        <button id="events" class="secondary">查看事件</button><button id="verdict">打开审阅结果</button>
+      </div>
+      <div id="dryResult" class="message" hidden></div>
+      <dl id="facts"></dl>
+      <div id="actionList"></div>
+      <div id="timeline" hidden></div>
+      <div class="row bottom">
+        <button id="reset" class="subtle">登记重置时间</button>
+        <button id="jobStart" class="subtle">＋ 登记作业</button>
+        <button id="jobDone" class="subtle">结束作业</button>
+        <button id="disable" class="subtle danger">停用登记</button>
+      </div>
+    </article>
+  </div>
+</section>
+<section id="setup" hidden>
+  <h1>接入项目</h1>
+  <p>只为选定的本地项目安装 Hook。新登记的会话不会自动启动监控。</p>
+  <div class="box stack">
+    <h3><b>1</b>项目与 Hook</h3>
+    <div class="row">
+      <button data-folder="workspace" class="secondary" id="workspace">当前工作区</button>
+      <button data-folder="sample" class="secondary">示例项目</button>
+      <button data-folder="choose" class="secondary">选择文件夹…</button>
+    </div>
+    <div class="row inset spread"><span id="project" class="mono path"></span><button id="hooks">检查并安装 Hook</button></div>
+    <div class="help">写入项目内的 .claude/settings.local.json。安装后请新开 Claude 会话。</div>
+  </div>
+  <form id="enroll" class="box stack">
+    <h3><b>2</b>关联会话</h3>
+    <div class="fields">
+      <label>会话模式<select id="mode"><option value="observe">观察已有会话</option><option value="managed">新建托管会话 · Haiku</option></select></label>
+      <label>目标文件<input required id="goal" value="goal.json" placeholder="项目内的相对路径"></label>
+    </div>
+    <div id="observe" class="stack">
+      <div class="row"><button type="button" class="secondary" id="pick">复制选择消息</button><button type="button" class="secondary" id="find">查找会话</button></div>
+      <div class="help" id="pickHelp">在目标 Claude 会话里单独发送复制的消息，然后查找会话。也可直接填入 UUID。</div>
+      <label>会话 UUID<input id="session" autocomplete="off" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"></label>
+    </div>
+    <div class="message" id="managed" hidden>登记时生成新 UUID。首次启动和额度恢复均使用 Haiku，不接管已有会话。</div>
+    <hr>
+    <h3><b>3</b>审阅条件</h3>
+    <div class="fields three">
+      <label>终审方式<select id="review"><option value="cli">Codex CLI · 只读</option><option value="gui">Codex GUI · 手动</option><option value="dot">Dot · 导出审阅包</option></select></label>
+      <label>静默时间（秒）<input required type="number" id="idle" min="60" value="600"></label>
+      <label>有效期（小时）<input required type="number" id="hours" min="1" max="168" value="48"></label>
+    </div>
+    <label class="check"><input id="close" type="checkbox" checked>等待会话关闭后再终审</label>
+    <label class="check"><input id="external" type="checkbox">我确认没有外部作业，或将逐项登记所有外部作业</label>
+    <div class="help">未确认外部作业时仅能观察。登记后目标和审阅条件固定。</div>
+    <div><button type="submit">登记会话</button></div>
+  </form>
+</section>
+<section id="gateway" hidden>
+  <div class="row spread"><h1>判断网关</h1><span class="tag" id="judgeState">未启用</span></div>
+  <p>可选的完成判断器。只在终审前核对目标、验收条件描述和最后一条回复。Claude Code 与 Codex 继续使用各自的登录。</p>
+  <form id="config" class="box stack">
+    <div class="fields">
+      <label>请求协议<select id="provider"><option value="anthropic">Anthropic Messages</option><option value="openai">OpenAI Chat Completions</option></select></label>
+      <label>认证方式<select id="auth"><option value="bearer">Bearer Token</option><option value="x-api-key">x-api-key</option><option value="api-key">api-key</option><option value="x-goog-api-key">x-goog-api-key</option></select></label>
+    </div>
+    <label>基础地址<input type="url" required id="base" autocomplete="off" placeholder="https://gateway.example/v1"></label>
+    <div class="endpoint mono" id="endpoint"></div>
+    <div class="fields model">
+      <label>模型 ID<input required id="model" autocomplete="off" placeholder="claude-haiku-5-5"></label>
+      <label>输出上限（含思考）<input type="number" id="limit" min="16" max="4096" required></label>
+    </div>
+    <div class="row spread inset">
+      <div><strong id="keyState">未录入密钥</strong><div class="help">使用 VS Code 密钥存储，按端点和认证方式绑定。</div></div>
+      <div class="row"><button type="button" class="secondary" id="enterKey">录入密钥</button><button type="button" id="forget" class="subtle danger">清除</button></div>
+    </div>
+    <label class="check"><input type="checkbox" id="enable">测试通过后，在新启动的监控中启用完成判断</label>
+    <div class="row"><button type="submit">保存并测试</button><button type="button" class="secondary" id="save">仅保存参数</button>
+      <button type="button" id="judgeOff" class="subtle">关闭判断</button></div>
+    <div class="help">每次测试只发送一个虚构样例，不读取会话和项目。修改参数后需重新测试才能启用。</div>
+  </form>
+</section>
+<footer><span>Session Watch · 0.4</span><span id="footnote">本地运行</span></footer>
+</main>
+<script nonce="{{nonce}}" src="{{js}}"></script>
+</body></html>

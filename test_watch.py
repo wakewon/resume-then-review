@@ -2,6 +2,7 @@
 import concurrent.futures as cf
 import json, os, pathlib, subprocess, sys, tempfile, time, unittest, uuid
 import watch as w
+from unittest.mock import patch
 
 class Fake:
     def __init__(self,s):
@@ -14,8 +15,8 @@ class Fake:
             return subprocess.CompletedProcess(argv,0,json.dumps(self.agents),"")
         if argv[0]=="claude":
             if self.claude=="timeout": raise subprocess.TimeoutExpired("claude",1)
-            ret={"session_id":self.s if self.claude!="wrong-id" else str(uuid.uuid4()),
-                 "is_error":self.claude=="rate-limit","result":"work was resumed"}
+            ret={"type":"result","subtype":"success","session_id":self.s if self.claude!="wrong-id" else str(uuid.uuid4()),
+                 "is_error":self.claude=="rate-limit","result":"  " if self.claude=="empty" else "work was resumed"}
             return subprocess.CompletedProcess(argv,0,json.dumps(ret),"")
         if "queue" in argv: return subprocess.CompletedProcess(argv,0,"queued","warning: no daemon")
         if self.codex=="timeout": raise subprocess.TimeoutExpired("codex",1)
@@ -81,6 +82,91 @@ class Tests(unittest.TestCase):
         self.assertTrue(pathlib.Path(body["packet"],"READY").is_file())
         self.assertNotEqual(self.fake.calls[-1][1]["cwd"],str(self.root))
         self.assertIn("read-only",self.calls("codex")[0])
+
+    def test_managed_candidate_waits_for_valid_result_and_exit(self):
+        self.st.enroll(self.s,self.root,self.goal,"managed","cli",600,48,True,False,claude_model="haiku")
+        def stream(st,s,token,deadline,args,root):
+            self.assertEqual(args[args.index("--model")+1],"haiku")
+            self.final(token)
+            self.advance(601)
+            self.assertIn("waiting for successful",self.tick()["review"])
+            return 1
+        with patch.object(w,"bin_path",return_value="claude"),patch.object(w,"real_run",self.fake),patch.object(w,"run_stream",side_effect=stream):
+            self.assertEqual(w.run_owned(self.st,self.s,True,"fixture",headless=True),1)
+        self.assertIn("no validated",self.tick()["review"])
+        self.assertFalse(self.st.get(self.s)[1]["completed_once"])
+        token=self.st.owned(self.s,headless=True)
+        self.final(token)
+        self.st.release(self.s,token,success=True)
+        self.advance(600)
+        self.assertEqual(self.tick()["review"],"reviewed")
+
+    def test_non_successful_or_ambiguous_results_are_rejected(self):
+        ok={"type":"result","subtype":"success","session_id":self.s,"is_error":False,"result":"done"}
+        self.assertTrue(w.valid_result(ok,self.s))
+        for change in ({"session_id":"foreign"},{"result":""},{"result":None},{"subtype":"error_max_turns"},
+                       {"result":"   "},{"type":"assistant"},{"is_error":True}):
+            self.assertFalse(w.valid_result(ok|change,self.s))
+        self.quota(); self.advance(1500); self.fake.claude="empty"
+        self.assertEqual(self.tick()["resume"],"hold")
+        self.assertEqual(self.row()["host"],"closed")
+
+    def test_new_prompt_from_same_interactive_owner_blocks_recovery(self):
+        token=self.quota(close=False)
+        self.event("UserPromptSubmit",token)
+        self.event("StopFailure",token,error="rate_limit")
+        self.st.release(self.s,token); self.advance(1500)
+        self.assertTrue(self.row()["incident"]["manual_attempt"])
+        self.assertIn("manual start",self.tick()["resume"])
+        self.assertFalse(self.fake.calls)
+
+    def test_managed_recovery_is_pinned_and_failed_result_revokes_stop(self):
+        self.st.enroll(self.s,self.root,self.goal,"managed","cli",600,48,True,False,claude_model="haiku")
+        tok=self.st.owned(self.s)
+        self.event("StopFailure",tok,error="rate_limit")
+        self.st.arm(self.s,"5h",self.t+60)
+        self.st.release(self.s,tok)
+        self.advance(240)
+        def recover(argv,**kw):
+            if "agents" not in argv:
+                self.assertEqual(argv[argv.index("--model")+1],"haiku")
+                self.final(kw["env"]["WATCH_OWNER"])
+                self.advance(601)
+                self.assertIn("waiting for successful",self.row()["review_gate"])
+                self.fake.claude="empty"
+            return self.fake(argv,**kw)
+        result=w.tick(self.st,self.s,True,run=recover,locate=lambda n:n)
+        self.assertEqual(result["resume"],"hold")
+        self.assertIn("no validated",result["review"])
+        self.assertFalse(self.calls("codex"))
+
+    def test_manual_tool_progress_does_not_rearm_failed_attempt(self):
+        token=self.quota(close=False)
+        self.event("UserPromptSubmit",token)
+        self.event("PostToolUse",token)
+        self.event("StopFailure",token,error="rate_limit")
+        self.st.release(self.s,token); self.advance(1500)
+        self.assertIn("manual start",self.tick()["resume"])
+        self.assertFalse(self.fake.calls)
+
+    def test_disabled_native_wait_requires_new_confirmation(self):
+        token=self.quota(close=False)
+        self.event("Notification",token,notification_type="quota_auto_resume_disabled")
+        self.stdout_rate(token)
+        self.st.release(self.s,token); self.advance(1500)
+        self.assertIn("confirm a new reset",self.tick()["resume"])
+        self.st.arm(self.s,"weekly",self.t+100)
+        self.advance(280)
+        self.assertEqual(self.tick()["resume"],"recovered")
+
+    def test_example_proof_requires_exact_line(self):
+        goal=pathlib.Path(w.__file__).parent/"examples"/"goal.json"
+        self.st.enroll(self.s,self.root,goal,"observe","cli",600,48,True,False)
+        for proof,ok in (("ROWS: 30",False),("OLD ROWS: 3",False),("# proof\r\nROWS: 3\r\n",True)):
+            (self.root/"proof.md").write_text(proof,encoding="utf-8")
+            self.final(last_assistant_message='WATCH_COMPLETE {"goal":"toy","checks":["row_count"]}')
+            self.advance(600)
+            self.assertEqual(self.tick(live=False)["review"]=="ready (dry-run)",ok)
 
     def test_phase_summary_without_marker(self):
         self.enroll(); self.final(last_assistant_message="Phase 1 done, TODO next")

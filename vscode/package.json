@@ -1,0 +1,36 @@
+{
+  "name": "session-watch",
+  "displayName": "Session Watch",
+  "description": "管理本机 Claude Code 会话、完成判断网关与 Codex 终审。",
+  "version": "0.4.0",
+  "publisher": "session-watch-local",
+  "private": true,
+  "engines": { "vscode": "^1.95.0" },
+  "categories": ["Other"],
+  "extensionKind": ["ui"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false },
+    "virtualWorkspaces": { "supported": false }
+  },
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      { "command": "sessionWatch.open", "category": "Session Watch", "title": "打开管理台", "icon": "$(open-preview)" },
+      { "command": "sessionWatch.setup", "category": "Session Watch", "title": "接入项目", "icon": "$(add)" },
+      { "command": "sessionWatch.gateway", "category": "Session Watch", "title": "配置判断网关", "icon": "$(settings-gear)" },
+      { "command": "sessionWatch.refresh", "category": "Session Watch", "title": "刷新会话", "icon": "$(refresh)" }
+    ],
+    "viewsContainers": { "activitybar": [
+      { "id": "session-watch", "title": "Session Watch", "icon": "media/watch.svg" }
+    ] },
+    "views": { "session-watch": [
+      { "id": "sessionWatch.sessions", "name": "本机会话" }
+    ] },
+    "menus": { "view/title": [
+      { "command": "sessionWatch.setup", "when": "view == sessionWatch.sessions", "group": "navigation@1" },
+      { "command": "sessionWatch.gateway", "when": "view == sessionWatch.sessions", "group": "navigation@2" },
+      { "command": "sessionWatch.refresh", "when": "view == sessionWatch.sessions", "group": "navigation@3" }
+    ] }
+  },
+  "scripts": { "test": "node --test test/*.test.js" }
+}
