@@ -524,12 +524,13 @@ class Update(Base):
             "PATH": os.pathsep.join(map(str, path)), "USERPROFILE": str(self.home), "HOME": str(self.home), "HOMEDRIVE": self.home.drive, "HOMEPATH": str(self.home)[2:],
             "APPDATA": str(roaming), "LOCALAPPDATA": str(local)}
         self.assertEqual(self.shell("$HOME").stdout.strip(), str(self.home))              # nothing below may reach the real home folder
-        shutil.copytree(here, self.remote, ignore=shutil.ignore_patterns(".git", ".claude", ".venv", "venv", "local_assets", "node_modules", "__pycache__"))
+        shutil.copytree(here, self.remote, ignore=shutil.ignore_patterns(".git", ".claude", ".scratch", ".venv", "venv", "local_assets", "node_modules", "__pycache__"))
         self.git("init", "-q")
         self.git("checkout", "-q", "-b", "main")
         self.commit("first")
         self.git("clone", "-q", str(self.remote), str(self.clone))
-        self.git("checkout", "-q", "-b", "wip/0.5.0")
+        # Start with a checkout on the old branch and no local main. Only the remote main will advance.
+        self.git("branch", "-m", "legacy", cwd=self.clone)
         self.guide = (here / "docs/windows.md").read_text(encoding="utf-8")
         self.first, self.later = re.findall(r"^```powershell\n((?:(?!```).)*install-dev\.ps1.*?)^```", self.guide, re.M | re.S)
 
@@ -549,7 +550,8 @@ class Update(Base):
     def installed(self, block, tip):
         p = self.shell(block)
         said = "".join((p.stdout + p.stderr).split())                                      # PowerShell wraps long lines
-        self.assertIn("".join(f"Installed {core.VERSION} from origin/wip/0.5.0 at {tip}.".split()), said, p.stdout[-1500:] + p.stderr[-1500:])
+        self.assertIn("".join(f"Installed {core.VERSION} from origin/main at {tip}.".split()), said, p.stdout[-1500:] + p.stderr[-1500:])
+        self.assertEqual(self.git("branch", "--show-current", cwd=self.clone), "main")
         self.assertEqual((self.git("rev-parse", "HEAD", cwd=self.clone), self.git("status", "--porcelain", cwd=self.clone)), (tip, ""))
         facts = json.loads((self.home / ".local/share/session-watch/install.json").read_text(encoding="utf-8"))
         self.assertEqual((facts["version"], P(facts["python"]).resolve()), (core.VERSION, P(sys.executable).resolve()))
@@ -560,15 +562,22 @@ class Update(Base):
         return len(calls)
 
     def test_documented_commands_install_the_fetched_commit(self):
-        self.assertEqual(self.installed(self.first, self.commit("second")), 2)             # a clone from before the branch and its script existed
+        self.assertEqual(self.installed(self.first, self.commit("second")), 2)
         (self.clone / "notes.txt").write_text("mine")
         tip = self.commit("third")
         p = self.shell(self.later)
         self.assertIn("Saveorstashlocalchanges", "".join(p.stderr.split()))
         self.assertEqual(len((self.tools / "calls.txt").read_text().splitlines()), 2)      # nothing was installed over it
         (self.clone / "notes.txt").unlink()
+        self.git("checkout", "-q", "legacy", cwd=self.clone)                            # the installer must select main itself
         self.assertEqual(self.installed(self.later, tip), 4)
         self.assertEqual(len(list((self.home / ".local/share/session-watch").glob("backup-*"))), 1)
+        self.git("commit", "--allow-empty", "-qm", "local change", cwd=self.clone)
+        local = self.git("rev-parse", "HEAD", cwd=self.clone)
+        p = self.shell(self.later)
+        self.assertIn("Localmainhasuniquecommits", "".join(p.stderr.split()))
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.clone), local)
+        self.assertEqual(len((self.tools / "calls.txt").read_text().splitlines()), 4)
         # The advice for an SSH path without quotes: Windows PowerShell 5.1 drops inner double quotes and would store the same broken value.
         self.shell(re.search(r"`(git config --global core\.sshCommand .+?)`", self.guide)[1])
         self.assertEqual(self.git("config", "--global", "core.sshCommand"), "'C:/Program Files/OpenSSH/ssh.exe'")
