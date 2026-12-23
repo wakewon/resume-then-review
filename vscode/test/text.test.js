@@ -33,6 +33,18 @@ test('gates: every goal and session state', () => {
   }
 });
 
+test('quota-only status describes the selected recovery policy and client state', () => {
+  const g = goal('tracking', {review: 'none'});
+  assert.match(T.goalText(g, session({mode: 'observe'})), /仅提醒/);
+  assert.match(T.goalText(g, session({external: true})), /正在监控额度/);
+  assert.match(T.goalText(g, session({external: false})), /确认外部作业/);
+  assert.match(T.goalText({...g, monitor: false}, session()), /监控已暂停/);
+  assert.match(T.DUE.open, /会话未关闭.*原窗口/);
+  assert.match(T.problem('open'), /已在其他客户端中打开/);
+  assert.equal(T.stateText(session()), '空闲');
+  assert.equal(T.stateText(session({presence: 'busy'})), '运行中');
+});
+
 test('a successful process with denied tools calls for a decision, not a completion', () => {
   const run = {action: 'resume', status: 'recovered', denied: ['Bash', 'Read'], how: 'idle'};
   assert.doesNotMatch(T.runText(run), /完成/);

@@ -69,7 +69,7 @@ function call(at, op, args = {}, key) {
     child.stdin.end(JSON.stringify({op, args}));
   });
 }
-Object.assign(text.PROBLEM, {'no-python': '找不到安装时使用的 Python，请重新安装命令行部分。', 'no-answer': '命令行部分没有正常返回。重试还是不行的话，请重新安装它。'});
+Object.assign(text.PROBLEM, {'no-python': '找不到安装时使用的 Python，请重新安装命令行部分。', 'no-answer': '命令行程序未正常响应。若重试后仍失败，请重新安装命令行程序。'});
 
 // A step may run for hours, so it is its own process and survives a window reload. Its result is in the state directory.
 // Windows ends every child that is not detached together with the extension host, but not what that child has started.
@@ -107,7 +107,7 @@ async function findPython(old) {
   }
   throw new Refusal('python-missing');
 }
-text.PROBLEM['python-missing'] = '需要 Python 3.10 或更新，没有找到。安装 Python 后再试。';
+text.PROBLEM['python-missing'] = '未检测到可用的 Python，请安装 Python 3.10 或更高版本后重试。';
 
 function installResult(out) {
   for (const line of out.trim().split(/\r?\n/).reverse()) {

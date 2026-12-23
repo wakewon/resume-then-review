@@ -122,7 +122,7 @@ test('automatic steps start only after one explanation, and destructive actions 
   one.answers.push(undefined);
   assert.equal((await one.page('enroll', args)).code, 'cancelled');
   assert.equal(one.view().sessions.length, 0);
-  one.answers.push('明白，开启');
+  one.answers.push('确认开启');
   assert.ok((await one.page('enroll', args)).ok);
   assert.ok((await one.page('monitor', {session: A, goal: 'toy', on: false})).ok);
   assert.ok((await one.page('monitor', {session: A, goal: 'toy', on: true})).ok);
@@ -137,7 +137,7 @@ test('automatic steps start only after one explanation, and destructive actions 
   assert.deepEqual(failed.map(f => f.i), [0, 1]);
   assert.equal(one.view().sessions[0].title, '新名字');
   await one.api.commands.executeCommand('sessionWatch.pauseAll');
-  assert.match(one.seen.messages.at(-1).message, /已暂停 1 个目标/);
+  assert.match(one.seen.messages.at(-1).message, /已暂停 1 项监控/);
   one.answers.push('删除记录');
   assert.ok((await one.page('forget', {session: A})).ok);
   assert.equal(one.view().sessions.length, 0);
@@ -269,7 +269,7 @@ test('opening a session respects where it lives', async t => {
   w.change('st.update(A, "test", lambda d, now: d.update(client="cli"))');
   await one.host.look();
   await one.page('claude', {session: A});
-  assert.match(one.seen.messages.at(-1).message, /还在终端里开着/);
+  assert.match(one.seen.messages.at(-1).message, /已在终端中打开/);
   assert.equal(one.seen.opened.length, 1);
 
   const id = (await one.page('enroll', {...enroll(false), root: w.root, session: undefined})).value.session;

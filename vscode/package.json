@@ -1,8 +1,8 @@
 {
   "name": "session-watch",
   "displayName": "Resume Then Review: Setup",
-  "description": "额度恢复后继续 Claude Code 会话，完成后交给 Codex 只读审阅。管理多个项目、会话和目标。非官方工具。",
-  "version": "0.5.2",
+  "description": "额度恢复后自动继续 Claude Code 会话或发送提醒。可选配目标验收与 Codex 只读审阅。非官方工具。",
+  "version": "0.5.3",
   "publisher": "session-watch-local",
   "private": true,
   "engines": { "vscode": "^1.95.0" },
@@ -45,7 +45,7 @@
       { "id": "sessionWatch.sessions", "name": "项目与会话" }
     ] },
     "viewsWelcome": [
-      { "view": "sessionWatch.sessions", "when": "sessionWatch.state == ready", "contents": "还没有跟踪任何会话。\n[添加监控](command:sessionWatch.setup)\n额度恢复后自动继续会话，完成后交给 Codex 只读审阅。" },
+      { "view": "sessionWatch.sessions", "when": "sessionWatch.state == ready", "contents": "暂无监控记录。\n[添加监控](command:sessionWatch.setup)\n额度恢复后可自动续跑或仅发送提醒。设置目标后可启用验收和审阅。" },
       { "view": "sessionWatch.sessions", "when": "sessionWatch.state == missing", "contents": "先安装命令行部分，它负责记录会话状态和启动官方程序。\n[安装](command:sessionWatch.install)\n需要 Python 3.10 或更新。[了解会写入哪些文件](command:sessionWatch.open)" },
       { "view": "sessionWatch.sessions", "when": "sessionWatch.state == old", "contents": "命令行部分的版本较旧。\n[更新](command:sessionWatch.install)\n旧文件会先备份，已有记录会保留。[了解详情](command:sessionWatch.open)" }
     ],

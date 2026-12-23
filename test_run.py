@@ -891,6 +891,55 @@ class Tools(Clients):
 
 
 class Command(Clients):
+    def test_page_quota_only_resumes_once_without_goal_messages_or_review(self):
+        self.now = time.time()
+        setup.hooks_apply(self.root, self.store.home)
+        args = dict(root=str(self.root), session=A, expected_cwd=str(self.root), goals=[],
+                    rules={"review": "none", "monitor": True, "hours": 72},
+                    options={"mode": "managed", "external": True, "permissions": "project", "when_open": "idle",
+                             "announce": True, "wrapup": True, "max_turns": 12})
+        self.claude(agents=[{"sessionId": A, "status": "idle", "cwd": str(self.root), "name": "论文"}])
+        self.assertTrue(self.rpc("enroll", **args)["ok"])
+        self.catch_up()
+        d, g = self.d(), self.g("limits")
+        self.assertEqual((d["title"], d["phase"], d["when_open"], d["max_turns"]), ("论文", "idle", "idle", 12))
+        self.assertFalse(d["announce"] or d["wrapup"])
+        self.assertEqual((g["review"], g["monitor"], g["deadline"] - g["created"]), ("none", True, 72 * 3600))
+        self.assertIsNone(self.hook("UserPromptSubmit", prompt="continue"))
+        self.stop(w.LIMIT_GOAL)
+        self.assertEqual(run.overview(self.store)["ready"], [])
+        self.limit()
+        self.hook("SessionEnd")
+        self.store.update(A, "test", lambda d, t: d["incident"].update(reset_at=t-400, seen=t-900))
+        self.assertEqual(self.why("resume", agents={}), "unconfirmed")
+        self.reading()
+        self.claude(steps=[OK])
+        self.assertEqual(run.dispatch(self.store, A, "resume", automatic=True)["status"], "recovered")
+        self.catch_up()
+        view = run.overview(self.store)
+        self.assertEqual((view["ready"], view["attention"], self.calls("codex")), ([], [], []))
+        self.assertEqual(len([x for x in self.calls() if "--resume" in x["argv"]]), 1)
+        self.assertIsNone(self.g("limits")["candidate"])
+
+    def test_quota_only_registration_checks_session_directory_and_preserves_existing_goals(self):
+        args = dict(root=str(self.root), session=A, goals=[], rules={"review": "none"})
+        self.assertEqual(self.rpc("enroll", **(args | {"rules": {}}))["code"], "no-goal")
+        self.assertEqual(self.rpc("enroll", **args, expected_cwd=str(self.tmp))["code"], "other-project")
+        self.enroll()
+        before = self.d()
+        self.assertEqual(self.rpc("enroll", **args, options={"mode": "managed"})["code"], "goal-exists")
+        self.assertEqual(self.d(), before)
+
+    def test_quota_only_new_session_is_available_for_interactive_start(self):
+        got = self.rpc("enroll", root=str(self.root), goals=[], rules={"review": "none", "monitor": True},
+                       options={"mode": "observe"})
+        s = got["value"]["session"]
+        self.assertEqual((self.d(s)["phase"], self.d(s)["mode"]), ("enrolled", "observe"))
+        self.assertTrue(self.g("limits", s)["monitor"])
+        self.assertIsNone(self.hook("SessionStart", s, source="startup"))
+        self.assertIsNone(self.hook("UserPromptSubmit", s, prompt="Task"))
+        self.assertEqual(self.why("resume", s=s), "observe")
+
     def test_adopt_existing_without_goal_injection_or_review(self):
         self.now = time.time()
         self.assertEqual(self.call("track-limits", A, "--monitor", "--title", "论文").returncode, 0)

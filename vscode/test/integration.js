@@ -65,7 +65,10 @@ async function run() {
   // A step that is running when the window goes away must finish on its own. run.py looks at the record after VS Code has exited.
   fs.writeFileSync(path.join(process.env.RTR_CLIENTS, 'claude.json'), JSON.stringify({tool: at.tool, home: at.home,
     steps: [{sleep: 15}, {type: 'result', subtype: 'success', is_error: false, num_turns: 1, result: 'Next step done.'}]}));
-  await host.ask('enroll', {root, session: B, goals: [GOAL], rules: {monitor: true}, options: {mode: 'managed', external: true}});
+  const quota = {root, session: B, expected_cwd: root, goals: [], rules: {review: 'none', monitor: true}, options: {mode: 'managed', external: true}};
+  assert.deepEqual(await host.calls.batch({items: [{op: 'enroll', args: quota}]}), []);
+  const tracked = view().sessions.find(x => x.session === B);
+  assert.deepEqual([tracked.goals[0].review, tracked.announce, tracked.wrapup], ['none', false, false]);
   hook('StopFailure', {session_id: B, error: 'rate_limit', last_assistant_message: "You've hit your session limit · resets 3:45pm"});
   hook('SessionEnd', {session_id: B, reason: 'other'});
   execFileSync(at.python, ['-B', '-c', 'import sys,time;sys.path.insert(0,sys.argv[1]);import watch_core as w;t=time.time();s=w.Store(sys.argv[2]);s.update(sys.argv[3],"test",lambda d,n:(d["incident"].update(reset_at=t-400,seen=t-900),None)[1]);s.usage_reading({"five_hour":{"used":2,"resets_at":t+9000}})', path.dirname(at.tool), at.home, B]);

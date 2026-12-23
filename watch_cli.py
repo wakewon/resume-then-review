@@ -28,10 +28,31 @@ def graceful():
 
 def enroll(store, root, goals, session=None, rules=None, options=None, expected_cwd=None):
     """Track goals for a chosen session, or reserve an id for a new managed one."""
+    if goals == [] and (rules or {}).get("review") == "none":
+        return track_limits(store, root, session, rules, options, expected_cwd)
     row = (run.agents() or {}).get(session, {}) if session else {}
     if row.get("duplicate"): raise Problem("busy", "several clients have this session open")
     return store.enroll(session or str(uuid.uuid4()), root, goals, rules, options, active=row.get("status") == "busy",
                         cwd=row.get("cwd"), expected_cwd=expected_cwd)
+
+
+def track_limits(store, root, session, rules, options, expected_cwd=None, *, last_active=None, notice=None):
+    """Use the same quota-only registration for the CLI and the setup page."""
+    options = dict(options or {}, announce=False, wrapup=False)
+    rules = {"review": "none", "monitor": rules.get("monitor", False), "hours": rules.get("hours", 168)}
+    if session is None:
+        return store.enroll(str(uuid.uuid4()), root, [core.LIMIT_GOAL], rules, options)
+    live = run.agents()
+    if live is None: raise Problem("no-list", "check the official session list first")
+    row = live.get(core.sid(session))
+    if row and (row["duplicate"] or not setup.same_project(row["cwd"], P(root).expanduser().resolve())):
+        raise Problem("other-project", "session is open in another project")
+    if notice and not last_active: raise Problem("bad-time", "include the time of the official notice")
+    existing = {"open": bool(row), "at": core.timestamp(last_active) if last_active else store.clock(), "notice": notice}
+    if row and row.get("name"): options.setdefault("title", row["name"][:200])
+    return store.enroll(session, root, [core.LIMIT_GOAL], rules, options,
+                        active=bool(row and (row["status"] != "idle" or row["waitingFor"])), existing=existing,
+                        cwd=row and row["cwd"], expected_cwd=expected_cwd)
 
 
 def judge_save(store, config=None):
@@ -284,17 +305,11 @@ def main(argv=None):
         for x in setup.sessions(st, a.workspace and a.workspace.resolve())["sessions"]:
             print(f"{x['session']}  {x['status'] or 'closed':8}  {'tracked' if x['tracked'] else '':8} {x['title'] or ''}  {x['cwd'] or ''}")
     elif a.cmd == "track-limits":
-        live = run.agents()
-        if live is None: raise Problem("no-list", "check the official session list first")
-        row = live.get(core.sid(a.session))
-        if row and (row["duplicate"] or not setup.same_project(row["cwd"], a.workspace.resolve())):
-            raise Problem("other-project", "session is open in another project")
-        if a.limit_notice and not a.last_active: raise Problem("bad-time", "include the time of the official notice")
-        existing = {"open": bool(row), "at": core.timestamp(a.last_active) if a.last_active else st.clock(), "notice": a.limit_notice}
-        emit(st.enroll(a.session, a.workspace, [core.LIMIT_GOAL], {"review": "none", "monitor": a.monitor},
-                       dict(mode=a.mode, checkpoint_score=a.checkpoint_score, permissions=a.permissions, external=a.all_external_jobs_tracked, when_open=a.when_open,
-                            title=a.title or ((row or {}).get("name") or "")[:200] or None, announce=False, wrapup=False),
-                       active=bool(row and (row["status"] != "idle" or row["waitingFor"])), existing=existing, cwd=row and row["cwd"]))
+        options = dict(mode=a.mode, checkpoint_score=a.checkpoint_score, permissions=a.permissions,
+                       external=a.all_external_jobs_tracked, when_open=a.when_open)
+        if a.title: options["title"] = a.title
+        emit(track_limits(st, a.workspace, a.session, {"monitor": a.monitor}, options,
+                          last_active=a.last_active, notice=a.limit_notice))
     elif a.cmd == "enroll":
         if a.review == "gui-queue" and not a.confirm_gui_review_readonly: raise Problem("bad-rule", "configure the dedicated GUI reviewer as read-only, then explicitly confirm")
         emit(enroll(st, a.workspace, [core.load_goal(g) for g in a.goal], a.session,

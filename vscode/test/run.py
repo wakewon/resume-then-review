@@ -42,7 +42,8 @@ def main():
         (profile / "User/settings.json").write_text(json.dumps({"sessionWatch.prefix": str(base / "local"), "security.workspace.trust.enabled": False,
             "telemetry.telemetryLevel": "off", "update.mode": "none", "extensions.autoUpdate": False, "extensions.autoCheckUpdates": False, "workbench.startupEditor": "none"}))
         env = {k: v for k, v in os.environ.items() if not k.startswith(("VSCODE_", "ELECTRON_"))}
-        env |= {"RTR_CLIENTS": str(clients), "PATH": str(clients) + os.pathsep + (env["PATH"] if os.name == "nt" else "/usr/bin:/bin"), "XDG_STATE_HOME": str(base / "state")}
+        env |= {"RTR_CLIENTS": str(clients), "PATH": str(clients) + os.pathsep + (env["PATH"] if os.name == "nt" else "/usr/bin:/bin"), "XDG_STATE_HOME": str(base / "state"),
+                "CLAUDE_CONFIG_DIR": str(base / "claude"), "CODEX_HOME": str(base / "codex")}
         own = [f"--user-data-dir={profile}", f"--extensions-dir={packages}"]
 
         vsix = base / "package.vsix"
@@ -58,6 +59,13 @@ def main():
         package = extension / "package.json"
         manifest = json.loads(package.read_text(encoding="utf-8"))
         (extension / "test-activate.js").write_text("""
+// macOS may prepend the login shell's PATH when the editor starts.
+if (process.platform !== 'win32') {
+  const dir = process.env.RTR_CLIENTS;
+  for (const file of ['claude', 'codex']) require('node:fs').accessSync(require('node:path').join(dir, file), require('node:fs').constants.X_OK);
+  if (process.env.PATH.split(':')[0] !== dir) console.log('window test: restoring fixture path before activation');
+  process.env.PATH = dir + ':/usr/bin:/bin';
+}
 const real = require('./extension.js');
 exports.deactivate = real.deactivate;
 exports.activate = async context => {
@@ -73,7 +81,7 @@ exports.activate = async context => {
                             "--disable-gpu", "--skip-welcome", "--skip-release-notes"], env=env, timeout=180, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         lines = p.stdout.splitlines()                 # VS Code itself is talkative
         passed = [x for x in lines if x.startswith("window test passed")]
-        print("\n".join(passed or lines[-60:]))
+        print("\n".join([x for x in lines if x.startswith("window test")] if passed else lines[-60:]))
         if p.returncode or not passed: return p.returncode or 1
         return left_alone(base / "state/session-watch")
     finally: shutil.rmtree(base, ignore_errors=True)

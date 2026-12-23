@@ -7,7 +7,7 @@ import contextlib, errno, hashlib, json, os, pathlib, re, sqlite3, stat, time, u
 from collections import namedtuple
 
 NAME = "Resume Then Review"
-VERSION = "0.5.2"
+VERSION = "0.5.3"
 SCHEMA = 2
 P = pathlib.Path
 
@@ -19,7 +19,7 @@ MODES = ("observe", "managed")
 WHEN_OPEN = ("notify", "fork", "idle")
 PERMISSIONS = ("readonly", "edit", "project")
 REVIEWS = ("cli", "gui", "gui-queue", "dot")
-LIMIT_GOAL = {"id": "limits", "title": "仅监控额度", "goal": "只跟踪会话的额度中断与恢复，不要求完成行，不送审。",
+LIMIT_GOAL = {"id": "limits", "title": "仅监控额度", "goal": "仅跟踪额度中断与恢复，无需验收，不提交审阅。",
               "criteria": {"resume": {"description": "仅在确认本会话因额度停止后处理"}}}
 LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z")
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@\[\]-]{0,127}\Z")

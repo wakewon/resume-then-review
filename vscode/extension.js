@@ -225,7 +225,7 @@ async function activate(context) {
     if (prompt) await env.clipboard.writeText(prompt);
     const copied = prompt ? '要发送的内容已复制，粘贴后发送即可。' : '';
     if (['busy', 'idle'].includes(x.presence) && x.client && !/vscode/.test(x.client)) {
-      window.showInformationMessage(plain(`「${titleOf(x)}」还在${x.client === 'cli' ? '终端' : '另一个应用'}里开着，请到那里继续。${copied}`));
+      window.showInformationMessage(plain(`「${titleOf(x)}」已在${x.client === 'cli' ? '终端' : '其他应用'}中打开，请在原窗口继续。${copied}`));
       return;
     }
     if (!here(x)) {
@@ -233,7 +233,7 @@ async function activate(context) {
       await commands.executeCommand('vscode.openFolder', Uri.file(cwd), {forceNewWindow: true});
       return;
     }
-    if (!vscode.extensions.getExtension(CLAUDE)) throw new Error(`这个窗口没有安装 Claude Code 扩展。可以在终端里运行 claude --resume ${x.session}。${copied}`);
+    if (!vscode.extensions.getExtension(CLAUDE)) throw new Error(`当前窗口未安装 Claude Code 扩展。可在终端中运行 claude --resume ${x.session}。${copied}`);
     // A string keeps the exact encoding; a Uri object would be re-encoded and lose & and # in the text.
     await env.openExternal(core.claudeLink(env.uriScheme, x.session, prompt));
     if (prompt) window.setStatusBarMessage('$(check) 内容已填入输入框并复制，确认后再发送', 8000);
@@ -319,8 +319,8 @@ async function activate(context) {
     return asking ||= requestConsent().finally(() => { asking = undefined; });
   }
   async function requestConsent() {
-    await ask2('开启自动步骤前请确认', '• 额度恢复后，会用你已登录的官方 Claude Code 在后台继续「自动续跑」的会话；目标完成后，会用官方 Codex 做一次只读审阅。\n'
-      + '• 两边都会消耗你自己的订阅额度，次数有上限，可以在「设置与诊断」里调整。\n• 只在 VS Code 开着、电脑没有休眠时运行。\n• 随时可以用「全部暂停」停下所有自动步骤。', '明白，开启');
+    await ask2('开启自动步骤前请确认', '• 启用「自动续跑」后，Claude Code 会在确认额度恢复后按会话设置继续执行。\n• 仅监控额度时不送审。设置目标后，完成时将按所选审阅方式处理。\n'
+      + '• 自动续跑和 Codex 审阅会消耗订阅额度。可在「设置与诊断」中调整次数上限。\n• 扩展仅在 VS Code 运行且电脑未休眠时启动自动步骤。\n• 选择「全部暂停」可阻止启动新的自动步骤。', '确认开启');
     await context.globalState.update('consent', 1);
   }
 
@@ -419,7 +419,7 @@ async function activate(context) {
     },
     async terminal({session, prompt}) {
       const x = view.sessions.find(y => y.session === session);
-      if (!x || !text.unstarted(x)) throw new Error('这个会话已经开始过了，请从 Claude Code 里打开它。');
+      if (!x || !text.unstarted(x)) throw new Error('该会话已启动，请在 Claude Code 中打开。');
       checkSession(x);
       const args = core.argv(at, 'run-owned', session, '--new', ...(prompt ? ['--prompt', prompt] : []));
       window.createTerminal({name: 'Claude · ' + titleOf(x), cwd: x.cwd || x.root, shellPath: at.python, shellArgs: args, iconPath: new ThemeIcon('eye')}).show();
@@ -578,7 +578,7 @@ async function activate(context) {
   });
   register('refresh', fresh);
   register('install', async () => { await calls.install(); window.showInformationMessage(`${NAME}：命令行部分 ${at.version} 已就绪。`); });
-  register('pauseAll', async () => { const {paused} = await op('pause-all', {}); await fresh(); window.showInformationMessage(paused ? `已暂停 ${paused} 个目标的自动步骤。正在运行的步骤会继续完成，可以在管理页停止。` : '没有开启的自动步骤。'); });
+  register('pauseAll', async () => { const {paused} = await op('pause-all', {}); await fresh(); window.showInformationMessage(paused ? `已暂停 ${paused} 项监控。当前任务将继续运行，可在管理页停止。` : '暂无已启用的监控。'); });
   register('monitorOn', change(true));
   register('monitorOff', change(false));
   register('openClaude', ({x}) => openClaude(x.session));

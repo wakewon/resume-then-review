@@ -139,7 +139,7 @@ test('a closed page cannot route its pending picker response to a replacement pa
 test('retry needs first-use consent and flagged material still needs separate approval', async t => {
   const {send, answers, requests} = await page(t);
   assert.equal((await send('retry')).code, 'cancelled');
-  answers.push('明白，开启');
+  answers.push('确认开启');
   assert.ok((await send('retry')).ok);
   assert.equal((await send('retry', {allow_flagged: true})).code, 'cancelled');
   assert.equal((await send('limits', {changes: {paid_usage: 1}})).code, 'cancelled');
@@ -210,7 +210,7 @@ test('imported automatic steps wait for consent, and a refusal cannot spin', asy
   await host.look();
   assert.equal(starts, 0);
   assert.equal(seen.messages.filter(m => m.modal).length, 1);
-  answers.push('明白，开启');
+  answers.push('确认开启');
   assert.ok((await send('monitor', {session, goal: 'toy', on: true})).ok);
   await host.look();
   await host.look();
