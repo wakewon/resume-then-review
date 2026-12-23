@@ -530,7 +530,8 @@ class Update(Base):
         self.commit("first")
         self.git("clone", "-q", str(self.remote), str(self.clone))
         self.git("checkout", "-q", "-b", "wip/0.5.0")
-        self.first, self.later = re.findall(r"^```powershell\n((?:(?!```).)*install-dev\.ps1.*?)^```", (here / "docs/windows.md").read_text(encoding="utf-8"), re.M | re.S)
+        self.guide = (here / "docs/windows.md").read_text(encoding="utf-8")
+        self.first, self.later = re.findall(r"^```powershell\n((?:(?!```).)*install-dev\.ps1.*?)^```", self.guide, re.M | re.S)
 
     def git(self, *args, cwd=None):
         return subprocess.run([self.git_exe, "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=cwd or self.remote, env=self.env, check=True, capture_output=True, encoding="utf-8").stdout.strip()
@@ -568,6 +569,9 @@ class Update(Base):
         (self.clone / "notes.txt").unlink()
         self.assertEqual(self.installed(self.later, tip), 4)
         self.assertEqual(len(list((self.home / ".local/share/session-watch").glob("backup-*"))), 1)
+        # The advice for an SSH path without quotes: Windows PowerShell 5.1 drops inner double quotes and would store the same broken value.
+        self.shell(re.search(r"`(git config --global core\.sshCommand .+?)`", self.guide)[1])
+        self.assertEqual(self.git("config", "--global", "core.sshCommand"), "'C:/Program Files/OpenSSH/ssh.exe'")
 
 
 if __name__ == "__main__": unittest.main()
