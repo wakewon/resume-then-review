@@ -110,5 +110,6 @@ npm.cmd --prefix vscode test
 
 ## 常见问题
 
+- **安装脚本一开始就报 `Split-Path` 的参数为空**　0.5.1 及更早的脚本在 Windows PowerShell 5.1 里不能这样启动。按「已有旧克隆，第一次更新」一节更新一次即可，或者在命令末尾加上 `-Repo .`。
 - **`git fetch` 报 `ssh variant 'simple' does not support setting port`**　Git 的 `core.sshCommand` 指向带空格的路径却没有加引号。改成带引号的写法即可，例如 `git config --global core.sshCommand '"C:/Program Files/OpenSSH/ssh.exe"'`。
 - **PostToolBatch 的开销**　满载的测试机上，每批工具调用约增加 0.1 秒。0.5.0 的 PowerShell Hook 约为 0.8 秒。

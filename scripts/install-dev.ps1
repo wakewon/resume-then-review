@@ -1,12 +1,14 @@
 # Run from the checkout, or pass -Repo when bootstrapping from a previous version.
 [CmdletBinding()]
 param(
-    [string]$Repo = (Split-Path -Parent $PSScriptRoot),
+    [string]$Repo,
     [string]$Remote,
     [string]$Prefix = (Join-Path $HOME '.local')
 )
 
 $ErrorActionPreference = 'Stop'
+# Not a default above: Windows PowerShell 5.1 started with -File leaves $PSScriptRoot empty there.
+if (-not $Repo) { $Repo = Split-Path -Parent $PSScriptRoot }
 $branch = 'wip/0.5.0'
 
 function Invoke-RepoGit {

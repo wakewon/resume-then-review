@@ -5,6 +5,8 @@ import ctypes
 import json
 import os
 import pathlib
+import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -501,6 +503,71 @@ class MovedFolder(Clients):
         self.assertEqual(run.dispatch(self.store, A, "resume")["code"], "folder-moved")
         self.assertEqual((self.calls(), self.d()["resumes"], self.record("resume")), ([], 0, (None, {})))
         self.assertIn("folder-moved", {a.get("why") for a in run.overview(self.store)["attention"]})
+
+
+@nt
+class Update(Base):
+    """Runs the commands of docs/windows.md exactly as they are written there. The home folder with the clone in it, the remote and
+    the installation are throwaway, and VS Code is a stand-in that only records how it was called."""
+    def setUp(self):
+        super().setUp()
+        here, system = P(run.__file__).resolve().parent, P(os.environ["SystemRoot"]) / "System32"
+        self.home, self.remote, self.tools = self.tmp / "home", self.tmp / "remote", self.tmp / "tools"
+        git = P(run.windows_executable("git", os.get_exec_path(), ()))
+        self.git_exe = next((str(p / "cmd/git.exe") for p in git.parents if (p / "cmd/git.exe").is_file()), str(git))     # Git Bash puts another one on PATH that only works inside it
+        self.clone, self.shell_exe = self.home / "Documents/Dev/resume-then-review", system / "WindowsPowerShell/v1.0/powershell.exe"
+        roaming, local = self.home / "AppData/Roaming", self.home / "AppData/Local"                                       # without them PowerShell keeps its caches in the current folder
+        for folder in (self.clone.parent, self.tools, roaming, local): folder.mkdir(parents=True)
+        (self.tools / "code.cmd").write_text(f'@echo %*>>"%~dp0calls.txt"\n@if "%~1"=="--list-extensions" echo session-watch-local.session-watch@{core.VERSION}\n')
+        path = (self.tools, P(self.git_exe).parent, P(sys.executable).parent, system, self.shell_exe.parent)
+        self.env = {k: v for k, v in os.environ.items() if k != "PSMODULEPATH" and not k.startswith(("WATCH_", "CLAUDE", "GIT_", "XDG_", "PYTHON"))} | {
+            "PATH": os.pathsep.join(map(str, path)), "USERPROFILE": str(self.home), "HOME": str(self.home), "HOMEDRIVE": self.home.drive, "HOMEPATH": str(self.home)[2:],
+            "APPDATA": str(roaming), "LOCALAPPDATA": str(local)}
+        self.assertEqual(self.shell("$HOME").stdout.strip(), str(self.home))              # nothing below may reach the real home folder
+        shutil.copytree(here, self.remote, ignore=shutil.ignore_patterns(".git", ".claude", ".venv", "venv", "local_assets", "node_modules", "__pycache__"))
+        self.git("init", "-q")
+        self.git("checkout", "-q", "-b", "main")
+        self.commit("first")
+        self.git("clone", "-q", str(self.remote), str(self.clone))
+        self.git("checkout", "-q", "-b", "wip/0.5.0")
+        self.first, self.later = re.findall(r"^```powershell\n((?:(?!```).)*install-dev\.ps1.*?)^```", (here / "docs/windows.md").read_text(encoding="utf-8"), re.M | re.S)
+
+    def git(self, *args, cwd=None):
+        return subprocess.run([self.git_exe, "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=cwd or self.remote, env=self.env, check=True, capture_output=True, encoding="utf-8").stdout.strip()
+
+    def commit(self, text):
+        (self.remote / "docs/note.md").write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-qm", text)
+        return self.git("rev-parse", "HEAD")
+
+    def shell(self, text):
+        return subprocess.run([str(self.shell_exe), "-NoProfile", "-Command", text], cwd=self.tmp, env=self.env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
+                              creationflags=HIDDEN, timeout=300)
+
+    def installed(self, block, tip):
+        p = self.shell(block)
+        said = "".join((p.stdout + p.stderr).split())                                      # PowerShell wraps long lines
+        self.assertIn("".join(f"Installed {core.VERSION} from origin/wip/0.5.0 at {tip}.".split()), said, p.stdout[-1500:] + p.stderr[-1500:])
+        self.assertEqual((self.git("rev-parse", "HEAD", cwd=self.clone), self.git("status", "--porcelain", cwd=self.clone)), (tip, ""))
+        facts = json.loads((self.home / ".local/share/session-watch/install.json").read_text(encoding="utf-8"))
+        self.assertEqual((facts["version"], P(facts["python"]).resolve()), (core.VERSION, P(sys.executable).resolve()))
+        self.assertTrue((self.home / ".local/bin/session-watch.cmd").is_file())
+        calls = (self.tools / "calls.txt").read_text().splitlines()
+        self.assertRegex(calls[-2], rf"^--install-extension .*resume-then-review-{re.escape(core.VERSION)}\.vsix\"? --force$")
+        self.assertTrue((self.clone / f"local_assets/resume-then-review-{core.VERSION}.vsix").is_file())
+        return len(calls)
+
+    def test_documented_commands_install_the_fetched_commit(self):
+        self.assertEqual(self.installed(self.first, self.commit("second")), 2)             # a clone from before the branch and its script existed
+        (self.clone / "notes.txt").write_text("mine")
+        tip = self.commit("third")
+        p = self.shell(self.later)
+        self.assertIn("Saveorstashlocalchanges", "".join(p.stderr.split()))
+        self.assertEqual(len((self.tools / "calls.txt").read_text().splitlines()), 2)      # nothing was installed over it
+        (self.clone / "notes.txt").unlink()
+        self.assertEqual(self.installed(self.later, tip), 4)
+        self.assertEqual(len(list((self.home / ".local/share/session-watch").glob("backup-*"))), 1)
 
 
 if __name__ == "__main__": unittest.main()
