@@ -21,10 +21,11 @@ async function run() {
       window.requestAnimationFrame = cb => { window.appFrames++; return frame(cb); };
       window.acquireVsCodeApi = () => ({postMessage({call, args, seq}) {
         if (call === 'configure') window.edits.push(args.options);
+        (window.calls ||= []).push([call, args?.root]);
         if (call === 'page-error') return window.errors.push(args.message);
         const value = {sessions: {listed: true, sessions: [{title, session: 'abc', status: 'idle'}]},
           goals: [{spec: {id: 'toy', title, goal: title, criteria: {one: {description: title}}, review_files: []}}],
-          'hooks-plan': {changed: false}, ready: null}[call];
+          'hooks-plan': {changed: true, before: '', after: '{}', file: args?.root + '/.claude/settings.local.json', replaces: []}, doctor: [], ready: null}[call];
         window.postMessage({reply: seq, ok: true, value}, '*');
       }});
       window.refresh = () => window.postMessage({push: 'state', value: {state: 'ready', folders: [{root: '/a', name: 'A'}], gateway: {saved: false},
@@ -81,8 +82,25 @@ async function run() {
     await page.locator('dialog').getByRole('button', {name: '关闭提示'}).click();
     await page.getByRole('alert').waitFor({state: 'hidden'});
     assert.ok(await page.locator('dialog').isVisible());
+    // A worktree with settings of its own: named in the list, set up there, and never turned into a project.
+    await page.evaluate(() => {
+      dialog = null;
+      window.postMessage({push: 'state', value: {state: 'ready', windows: true, installed: {version: '1', home: '/h'}, folders: [], gateway: {saved: false, config: {provider: 'anthropic', auth: 'bearer', base: '', model: 'm', max_tokens: 64}},
+        view: {projects: [{root: '/a', name: 'A', hooks: {state: 'ok'}, folders: [{root: '/a/tree', needed: true, hooks: {state: 'none'}}]}], sessions: [], now: Date.now() / 1000, usage: {}, limits: {},
+          attention: [{code: 'hooks', session: null, root: '/a/tree', project: '/a', state: 'none'}]}}}, '*');
+      window.postMessage({push: 'show', value: {tab: 'home'}}, '*');
+    });
+    await page.evaluate(() => { window.calls = []; show('settings'); });
+    const row = page.locator('li', {hasText: '会话目录'});
+    assert.match(await row.innerText(), /\/a\/tree · Hook 还没安装/);
+    await row.getByRole('button', {name: '查看并安装'}).click();
+    await page.locator('dialog').getByRole('button', {name: '安装', exact: true}).click();
+    await page.locator('dialog').waitFor({state: 'hidden'});
+    const calls = await page.evaluate(() => window.calls.filter(([name]) => /^(hooks|project)-/.test(name)));
+    assert.deepEqual(calls, [['hooks-plan', '/a/tree'], ['hooks-apply', '/a/tree']]);
+    assert.ok(await page.getByLabel(/不能只限定在审阅包内读取时/).isDisabled());
     assert.deepEqual([...errors, ...await page.evaluate(() => window.errors)], []);
-    console.log('page test passed: deferred navigation, editing, details, options, plain text, opt-in, queued saves, drafts, retry and dialogs');
+    console.log('page test passed: deferred navigation, editing, details, options, plain text, opt-in, queued saves, drafts, retry, dialogs and folders with their own hooks');
   } finally { await browser.close(); }
 }
 run().catch(e => { console.error(e); process.exitCode = 1; });

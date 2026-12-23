@@ -289,10 +289,11 @@ async function activate(context) {
   // ------------------------------------------------ what the page may ask for
 
   // Paths in page messages must come from this window, the local project list or a native picker.
-  const selected = new Set();
+  const selected = new Set(), offered = new Set();        // `offered`: folders of listed sessions, only good for their hooks
   const rooted = new Set(['picked', 'sessions', 'goals', 'goal-save', 'goal-delete', 'goal-check', 'enroll', 'project-add', 'project-drop', 'hooks-plan', 'hooks-apply']);
-  function checkRoot(root, allowMissing = false) {
-    const known = selected.has(root) || folders().some(f => f.root === root) || view?.projects.some(p => p.root === root);
+  function checkRoot(root, allowMissing = false, hooks = false) {
+    const known = selected.has(root) || folders().some(f => f.root === root) || view?.projects.some(p => p.root === root
+      || hooks && p.folders?.some(f => f.root === root)) || hooks && offered.has(root);
     if (!known || typeof root !== 'string' || !path.isAbsolute(root)) throw new Error('请先在本窗口选择这个项目文件夹。');
     if (!allowMissing) checkFolder(root);
   }
@@ -334,6 +335,7 @@ async function activate(context) {
       await consent();   // retry also turns monitoring back on
     },
     async limits({changes}) {
+      if (changes?.broad_read === 1 && process.platform === 'win32') throw new Error('Windows 上不能扩大读取范围：Codex 在那里的只读命令仍然能删除文件。');
       if (changes?.paid_usage === 1) await ask2('允许自动续跑使用付费额度？', '套餐额度用完后，后台任务可能产生额外费用。', '允许付费额度');
       if (changes?.broad_read === 1) await ask2('放宽审阅读取范围？', '无法隔离审阅包时，Codex 也可能读取包以外的文件。', '允许扩大读取范围');
     },
@@ -347,7 +349,7 @@ async function activate(context) {
   async function op(name, args) {
     if (!pass.has(name)) throw new Error('不支持的操作。');
     if (state !== 'ready') return ask(name, args);
-    if (rooted.has(name)) checkRoot(args.root, name === 'project-drop');
+    if (rooted.has(name)) checkRoot(args.root, name === 'project-drop', /^hooks-/.test(name));
     if (name === 'unblock') backoff.clear();
     if (['enroll', 'configure'].includes(name) && args.options?.when_open === 'idle') {
       await ask2('允许空闲时续写原会话？', '额度恢复后会优先尝试原进程，必要时另起官方 CLI 向同一会话写入。续跑期间请勿在原窗口发消息，同时写入可能丢失消息。检测到冲突时会尝试停止后台续跑，但无法保证没有重叠。结束后请重新打开原会话。', '允许续写');
@@ -364,7 +366,9 @@ async function activate(context) {
       return ask('hooks-apply', {root, remove, expect: plan.expect});
     }
     await before[name]?.(args);
-    return ask(name, args);
+    const value = await ask(name, args);
+    if (name === 'sessions') for (const x of value?.sessions || []) if (x.hooks) offered.add(x.hooks.root);
+    return value;
   }
 
   const calls = {
@@ -503,7 +507,7 @@ async function activate(context) {
       bar.backgroundColor = mine.length || trouble ? new ThemeColor('statusBarItem.warningBackground') : undefined;
       bar.show();
     }
-    panel?.webview.postMessage({push: 'state', value: {state, trouble, view, folders: folders(), gateway: await gatewayState(), userHome: core.home, bundled: bundled.version, installed: at && {version: at.version, home: at.home}, prefix: prefix(), stateHome: core.stateHome()}});
+    panel?.webview.postMessage({push: 'state', value: {windows: process.platform === 'win32', state, trouble, view, folders: folders(), gateway: await gatewayState(), userHome: core.home, bundled: bundled.version, installed: at && {version: at.version, home: at.home}, prefix: prefix(), stateHome: core.stateHome()}});
   }
   function usageLine() {
     const w = view?.usage.windows;
@@ -526,7 +530,7 @@ async function activate(context) {
     },
     getTreeItem({kind, p, x, g}) {
       if (kind === 'project') {
-        const n = view.attention.filter(a => a.root === p.root || view.sessions.some(y => y.session === a.session && y.root === p.root)).length;
+        const n = view.attention.filter(a => (a.project || a.root) === p.root || view.sessions.some(y => y.session === a.session && y.root === p.root)).length;
         return Object.assign(new TreeItem(p.name, Fold.Expanded), {id: p.root, description: n ? `${n} 项待处理` : '', tooltip: p.root, iconPath: new ThemeIcon('folder'), contextValue: 'project'});
       }
       const command = {command: 'sessionWatch.open', title: '查看', arguments: [x.session]};
@@ -548,7 +552,7 @@ async function activate(context) {
     const media = Uri.joinPath(context.extensionUri, 'media');
     const page = panel = window.createWebviewPanel('sessionWatch.dashboard', NAME, vscode.ViewColumn.Active, {enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [media]});
     page.iconPath = Uri.joinPath(media, 'watch.svg');
-    page.onDidDispose(() => { if (panel === page) { panel = undefined; selected.clear(); } });
+    page.onDidDispose(() => { if (panel === page) { panel = undefined; selected.clear(); offered.clear(); } });
     page.webview.onDidReceiveMessage(async m => { await handle(m, page); if (panel === page && m?.call === 'ready') show(); });
     page.onDidChangeViewState(e => { if (e.webviewPanel.visible) void look(); });
     const link = file => page.webview.asWebviewUri(Uri.joinPath(media, file)).toString();

@@ -6,7 +6,7 @@ const path = require('node:path');
 const {execFileSync} = require('node:child_process');
 const vscode = require('vscode');
 
-const A = '00000000-0000-4000-8000-000000000001', NAME = 'Resume Then Review';
+const A = '00000000-0000-4000-8000-000000000001', B = '00000000-0000-4000-8000-000000000002', NAME = 'Resume Then Review';
 const GOAL = {id: 'toy', title: '小目标', goal: 'Finish it', criteria: {rows: {description: 'one row', path: 'proof.txt', exact_line: 'rows=1'}}, review_files: []};
 const later = ms => new Promise(r => setTimeout(r, ms));
 async function until(what, check, ms = 20000) {
@@ -61,6 +61,15 @@ async function run() {
   await until('the page again', () => drawn === 2);
   for (const c of ['setup', 'gateway', 'open']) { await commands.executeCommand('sessionWatch.' + c, c === 'open' ? A : undefined); await later(1200); }       // every tab, now with data
   assert.deepEqual(mistakes, []);
+
+  // A step that is running when the window goes away must finish on its own. run.py looks at the record after VS Code has exited.
+  fs.writeFileSync(path.join(process.env.RTR_CLIENTS, 'claude.json'), JSON.stringify({tool: at.tool, home: at.home,
+    steps: [{sleep: 15}, {type: 'result', subtype: 'success', is_error: false, num_turns: 1, result: 'Next step done.'}]}));
+  await host.ask('enroll', {root, session: B, goals: [GOAL], rules: {monitor: true}, options: {mode: 'managed', external: true}});
+  hook('StopFailure', {session_id: B, error: 'rate_limit', last_assistant_message: "You've hit your session limit · resets 3:45pm"});
+  hook('SessionEnd', {session_id: B, reason: 'other'});
+  execFileSync(at.python, ['-B', '-c', 'import sys,time;sys.path.insert(0,sys.argv[1]);import watch_core as w;t=time.time();s=w.Store(sys.argv[2]);s.update(sys.argv[3],"test",lambda d,n:(d["incident"].update(reset_at=t-400,seen=t-900),None)[1]);s.usage_reading({"five_hour":{"used":2,"resets_at":t+9000}})', path.dirname(at.tool), at.home, B]);
+  await until('the running step', () => view().sessions.find(x => x.session === B)?.runs.some(r => r.status === 'dispatching'));
   console.log(`window test passed: VS Code ${vscode.version}, extension ${ext.packageJSON.version}`);
 }
 module.exports = {run};

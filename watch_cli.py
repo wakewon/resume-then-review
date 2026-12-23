@@ -68,11 +68,18 @@ def usage_now(store):
 
 def with_hooks(store, view):
     """Adds each project's hook state; goals that nothing reports on are the user's first problem."""
-    for x in view["projects"]:
-        x["hooks"] = setup.hooks_state(x["root"], store.home) if P(x["root"]).is_dir() else {"state": "gone", "file": None}
-        waits = [s for s in view["sessions"] if s["root"] == x["root"] and any(g["monitor"] for g in s["goals"])]
-        if waits and x["hooks"]["state"] != "ok": view["attention"].insert(0, {"code": "hooks", "session": None, "root": x["root"], "state": x["hooks"]["state"]})
+    for x, place in zip(view["projects"], setup.hook_places(store, view["projects"], view["sessions"])):
+        x |= {k: place[k] for k in ("hooks", "folders")}
+        for f in (place, *place["folders"]):
+            if f["needed"] and f["hooks"]["state"] != "ok":
+                view["attention"].insert(0, {"code": "hooks", "session": None, "root": f["root"], "state": f["hooks"]["state"]} | ({} if f is place else {"project": x["root"]}))
     return view
+
+
+def hooks_apply(store, root, expect, remove=False):
+    done = setup.hooks_apply(root, store.home, remove, expect)
+    setup.remember_folder(store, root, remove)
+    return done
 
 
 def show(store): return with_hooks(store, run.overview(store, run.agents()))
@@ -96,7 +103,7 @@ OPS = {
     "goal-load": lambda st, file: core.load_goal(file),
     "project-add": lambda st, root, name=None: st.add_project(root, name), "project-drop": lambda st, root: st.drop_project(root),
     "hooks-state": lambda st, root: setup.hooks_state(root, st.home), "hooks-plan": lambda st, root, remove=False: setup.hooks_plan(root, st.home, remove),
-    "hooks-apply": lambda st, root, expect, remove=False: setup.hooks_apply(root, st.home, remove, expect),
+    "hooks-apply": hooks_apply,
     "picked": lambda st, code, root: [x for x in st.picked(code) if setup.same_project(x["cwd"], root)], "limits": lambda st, changes=None: st.limits(**(changes or {})), "usage": usage_now,
     "judge-save": judge_save, "judge-check": judge_check, "doctor": setup.doctor, "purge": setup.purge,
 }
@@ -298,8 +305,10 @@ def main(argv=None):
         plan = setup.hooks_plan(a.workspace, st.home, a.cmd == "hooks-remove")
         if a.dry_run: emit(plan)
         else:
-            emit(setup.hooks_apply(a.workspace, st.home, a.cmd == "hooks-remove", plan["expect"]))
-            if a.cmd == "hooks-install": st.add_project(a.workspace)
+            done = setup.hooks_apply(a.workspace, st.home, a.cmd == "hooks-remove", plan["expect"])
+            if a.cmd == "hooks-install" and not setup.covered(st, a.workspace): st.add_project(a.workspace)
+            setup.remember_folder(st, a.workspace, a.cmd == "hooks-remove")
+            emit(done)
     elif a.cmd == "picked": emit(st.picked(a.code))
     elif a.cmd == "arm-reset": emit(st.arm(a.session, a.kind, core.timestamp(a.time)))
     elif a.cmd in ("job-start", "job-done"): emit(st.job(a.session, a.name, a.cmd == "job-start"))

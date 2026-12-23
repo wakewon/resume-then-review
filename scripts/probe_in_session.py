@@ -113,7 +113,7 @@ def probe(cli, folder, intervene, monitor=False):
         p.stdin.write(json.dumps({'type': 'user', 'message': user, 'session_id': sid, 'parent_tool_use_id': None}) + '\n')
         p.stdin.flush()
 
-    def expect(code):
+    def expect(code, exact=True):
         try:
             reply = results.get(timeout=40)
         except queue.Empty:
@@ -123,7 +123,7 @@ def probe(cli, folder, intervene, monitor=False):
         at, data = reply
         if data.get('is_error') and core.limit_message(data.get('result') or '', time.time())[2]:
             raise RuntimeError(f'Official quota limit while waiting for {code}; check /usage before retrying')
-        if not run.valid_result(data, sid) or data['result'].strip() != code or data.get('permission_denials'):
+        if not run.valid_result(data, sid) or (exact and data['result'].strip() != code) or data.get('permission_denials'):
             raise RuntimeError(f'Expected a successful same-session {code} result '
                                f'(valid={run.valid_result(data, sid)}, denied={bool(data.get("permission_denials"))})')
         return at
@@ -138,7 +138,8 @@ def probe(cli, folder, intervene, monitor=False):
             simulated_stop(store, sid, p.pid)
         if intervene:
             send('USER_OK')
-        elapsed = expect('USER_OK' if intervene else 'SECOND_OK') - start
+        # The production prompt asks to continue unfinished work, so a model may answer it in its own words. The history below decides.
+        elapsed = expect('USER_OK' if intervene else 'SECOND_OK', exact=not monitor) - start
         if not monitor and not intervene and elapsed < 4:
             raise RuntimeError('The second turn came before the timer')
         # Leave another full timer interval for an accidental third turn.

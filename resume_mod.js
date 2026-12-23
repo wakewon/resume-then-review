@@ -56,7 +56,7 @@ async function poll($) {
     }
     const grant = await call($, 'take', session, id)
     if (!grant?.text) return
-    task = { session, id, limit: grant.limit, marker: grant.marker }
+    task = { session, id, limit: grant.limit, marker: grant.marker, asked: new Set() }
     const same = session === await $.session.id() && clientRoot(grant.root) === clientRoot(await $.session.root())
     const now = await $.clock.now()
     const check = await $.session.info()
@@ -104,8 +104,27 @@ export function register(on) {
     generation++
     return next(e)
   })
+  // That event only reports the classifier of auto mode. For everything else the engine's verdict counts: `deny` is final, and an
+  // `ask` was refused if the call never ran, whether by the person, by the mode or because nobody could be asked.
   on('classic.PermissionDenied', ($, e, next) => {
     if (current?.turn) current.denied = true
+    return next(e)
+  })
+  on('tool.check', async ($, e, next) => {
+    const verdict = await next(e)
+    if (current?.turn && e.tool_use_id) {
+      if (verdict.decision === 'deny') current.denied = true
+      else if (verdict.decision === 'ask') current.asked.add(e.tool_use_id)
+      else current.asked.delete(e.tool_use_id)
+    }
+    return verdict
+  }).catch(($, e, next) => next(e))
+  on('classic.PostToolUse', ($, e, next) => {
+    current?.asked.delete(e.tool_use_id)
+    return next(e)
+  })
+  on('classic.PostToolUseFailure', ($, e, next) => {
+    current?.asked.delete(e.tool_use_id)
     return next(e)
   })
   on('turn.start', async ($, e, next) => {
@@ -135,7 +154,8 @@ export function register(on) {
     if (current?.turn === e.turnId && e.agentId === undefined) {
       const task = current
       current = undefined
-      await report($, task, task.capped ? 'capped' : task.denied ? 'denied' : e.isAborted ? 'cancelled' : 'ended')
+      const denied = task.denied || !e.isAborted && task.asked.size > 0
+      await report($, task, task.capped ? 'capped' : denied ? 'denied' : e.isAborted ? 'cancelled' : 'ended')
     }
     return next(e)
   })

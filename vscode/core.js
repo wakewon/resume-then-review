@@ -72,15 +72,19 @@ function call(at, op, args = {}, key) {
 Object.assign(text.PROBLEM, {'no-python': '找不到安装时使用的 Python，请重新安装命令行部分。', 'no-answer': '命令行部分没有正常返回。重试还是不行的话，请重新安装它。'});
 
 // A step may run for hours, so it is its own process and survives a window reload. Its result is in the state directory.
+// Windows ends every child that is not detached together with the extension host, but not what that child has started.
 function dispatch(at, item, key, done, config) {
   // The CLI will reject the key if another window changed the saved gateway in the meantime.
   if (key && !config) throw new Error('网关配置已变化，请刷新后重试。');
   const child = spawn(at.python, argv(at, 'dispatch', item.session, '--action', item.action, ...(item.goal ? ['--goal', item.goal] : [])),
-    {cwd: home, env: environment(process.env, key, config), detached: !win, stdio: 'ignore', windowsHide: true});
+    {cwd: home, env: environment(process.env, key, config), detached: true, stdio: 'ignore', windowsHide: true});
   child.once('error', done);
   child.once('exit', done);
   child.unref();
 }
+
+// Full paths only: for a bare name Windows looks in the current folder first, and that can be a project.
+const onPath = name => (process.env.PATH || '').split(path.delimiter).map(d => path.join(d.replace(/^"(.*)"$/, '$1'), name)).filter(f => path.isAbsolute(f));
 
 async function pythons(old) {
   const names = [];
@@ -89,7 +93,7 @@ async function pythons(old) {
     try { names.push(/exec (\S*python[\w.]*)/.exec(await fs.readFile(path.join(home, '.local/bin/session-watch'), 'utf8'))?.[1]); } catch { /* no older starter */ }
     const dirs = environment(process.env).PATH.split(':');
     for (const name of ['python3', 'python3.15', 'python3.14', 'python3.13', 'python3.12', 'python3.11', 'python3.10']) for (const dir of dirs) names.push(path.join(dir, name));
-  } else names.push('python.exe', 'py.exe');
+  } else names.push(...onPath('py.exe'), ...onPath('python.exe'));      // the launcher knows real installations; other programs put their own Python on PATH
   // On a Mac without developer tools /usr/bin/python3 only opens an installer dialog.
   return [...new Set(names.filter(n => n && !(process.platform === 'darwin' && n.startsWith('/usr/bin/'))))];
 }
@@ -97,7 +101,7 @@ async function pythons(old) {
 async function findPython(old) {
   for (const name of await pythons(old)) {
     if (path.isAbsolute(name)) { try { await fs.access(name); } catch { continue; } }
-    const found = await new Promise(resolve => execFile(name, [...pythonFlags, '-c', 'import sys;print(sys.executable if sys.version_info>=(3,10) and sys.prefix==sys.base_prefix else "")'],
+    const found = await new Promise(resolve => execFile(name, [...(win && path.basename(name) === 'py.exe' ? ['-3'] : []), ...pythonFlags, '-c', 'import sys;print(sys.executable if sys.version_info>=(3,10) and sys.prefix==sys.base_prefix else "")'],
       {timeout: 10000, windowsHide: true}, (err, out) => resolve(err ? '' : out.trim())));
     if (found) return found;
   }
@@ -158,4 +162,4 @@ function reworkPrompt(goal, detail) {
     + `全部满足后，在回复最后单独一行给出：\n${goal.marker}`;
 }
 
-module.exports = {installResult, fold, Refusal, installation, newer, environment, call, dispatch, findPython, install, argv, settings, endpoint, scope, upgraded, defaults, secretName, validId, inside, claudeLink, reworkPrompt, home, stateHome};
+module.exports = {installResult, onPath, fold, Refusal, installation, newer, environment, call, dispatch, findPython, install, argv, settings, endpoint, scope, upgraded, defaults, secretName, validId, inside, claudeLink, reworkPrompt, home, stateHome};

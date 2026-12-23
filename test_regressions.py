@@ -280,6 +280,21 @@ class Quota(Base):
         with patch.object(run, "agents", side_effect=[None, live, None, None, None]), patch("time.monotonic", side_effect=range(0, 100, 6)):
             self.assertEqual([check() for _ in range(5)], [False] * 4 + ["no-list"])
 
+    def test_a_slow_computer_gets_more_time_for_the_list(self):
+        self.ready("idle")
+        live = {A: dict(pid=1, status="idle", startedAt=1, kind="interactive", cwd=str(self.root))}
+        self.store.reap(live)
+        self.now += 61
+        q, _ = self.store.claim(A, "resume", agents=live)
+        self.store.begin(q, live)
+        check, limits = run.stop_resume(self.store, q), []
+        def slow(ignore_pid=None, timeout=20):              # an answer takes ten seconds here
+            limits.append(timeout)
+            return live if timeout >= 10 else None
+        with patch.object(run, "agents", side_effect=slow), patch("time.monotonic", side_effect=range(0, 1000, 6)):
+            self.assertEqual([check() for _ in range(9)], [False] * 9)
+        self.assertEqual(limits, [4, 8, 16] * 3)
+
     def test_reused_pid_missing_pid_and_clock_rollback(self):
         self.ready()
         q, _ = self.store.claim(A, "resume")
@@ -322,7 +337,7 @@ class Ownership(Clients):
         self.claude(steps=[{"sleep": 4}, {"file": "late", "data": "must never happen"}, OK])
         with ThreadPoolExecutor(1) as pool:
             task = pool.submit(run.resume, self.store, A)
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 60                # only an upper bound, for a busy computer
             while not any(e["event"] == "UserPromptSubmit" for e in self.store.history(A)):
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(.04)

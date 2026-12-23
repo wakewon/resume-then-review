@@ -142,7 +142,10 @@ test('retry needs first-use consent and flagged material still needs separate ap
   answers.push('明白，开启');
   assert.ok((await send('retry')).ok);
   assert.equal((await send('retry', {allow_flagged: true})).code, 'cancelled');
-  for (const key of ['paid_usage', 'broad_read']) assert.equal((await send('limits', {changes: {[key]: 1}})).code, 'cancelled');
+  assert.equal((await send('limits', {changes: {paid_usage: 1}})).code, 'cancelled');
+  const wide = await send('limits', {changes: {broad_read: 1}});
+  if (process.platform === 'win32') assert.match(wide.message, /仍然能删除文件/);       // not on offer there, so nothing to agree to
+  else assert.equal(wide.code, 'cancelled');
   assert.deepEqual(requests, [{op: 'retry', args: {}}]);
   answers.push('仍然送审');
   assert.ok((await send('retry', {allow_flagged: true})).ok);

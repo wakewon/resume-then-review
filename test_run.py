@@ -11,8 +11,8 @@ import json, os, subprocess, sys, time
 here = os.path.dirname(os.path.abspath(__file__)); conf = json.load(open(here + "/claude.json")); argv = sys.argv[1:]
 def note(**x): open(here + "/claude.log", "a").write(json.dumps(x) + "\n")
 if argv == ["--version"]: print(conf.get("version", "2.1.355") + " (Claude Code)"); sys.exit()
-if argv[:2] == ["auth", "status"]: print(json.dumps({"loggedIn": conf.get("login", True), "email": "someone"})); sys.exit()
-if argv[:1] == ["agents"]: print(json.dumps(conf.get("agents", []))); sys.exit(conf.get("agents_rc", 0))
+if argv[:2] == ["auth", "status"]: print(json.dumps({"loggedIn": conf.get("login", True), "email": "someone", "subscriptionType": conf.get("plan", "max")})); sys.exit()
+if argv[:1] == ["agents"]: time.sleep(conf.get("agents_delay", 0)); print(json.dumps(conf.get("agents", []))); sys.exit(conf.get("agents_rc", 0))
 text = sys.stdin.read()
 note(argv=argv, text=text, cwd=os.getcwd(), env={k: v for k, v in os.environ.items() if k.startswith(("WATCH_", "CLAUDE", "ANTHROPIC", "OPENAI", "VSCODE"))})
 if text.strip() == "/usage":
@@ -38,7 +38,12 @@ here = os.path.dirname(os.path.abspath(__file__)); conf = json.load(open(here + 
 if argv == ["--version"]: print("codex-cli 0.179.0"); sys.exit()
 if argv[:2] == ["login", "status"]: sys.exit(0 if conf.get("login", True) else 1)
 if argv[:2] == ["features", "list"]: print("apps  stable  true\nhooks  stable  true\nshell_tool  stable  true"); sys.exit()
-if argv[:1] == ["sandbox"]: sys.exit(0 if argv[-1].endswith("request.json") or conf.get("leaky") else 1)
+if argv[:1] == ["sandbox"]:
+    if os.name == "nt" and 'windows.sandbox="mxc"' not in argv: sys.exit("this back end cannot confine reads")
+    if "del" in argv:
+        if conf.get("deletes"): os.unlink(argv[-1])
+        sys.exit(0)
+    sys.exit(0 if argv[-1].endswith("request.json") or conf.get("leaky") else 1)
 if argv[:1] == ["queue"]: open(here + "/codex.log", "a").write(json.dumps({"argv": argv}) + "\n"); sys.exit(conf.get("rc", 0))
 text = sys.stdin.read()
 open(here + "/codex.log", "a").write(json.dumps({"argv": argv, "text": text, "cwd": os.getcwd(), "files": sorted(os.listdir("evidence")), "request": json.load(open("request.json", encoding="utf-8"))}) + "\n")
@@ -116,6 +121,10 @@ class Clients(Base):
         log = self.bin / f"{name}.log"
         return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
 
+    def catch_up(self):
+        """The stand-ins' hooks run on real time. On a busy computer a run can take longer than the allowed clock difference."""
+        self.now = max(self.now, time.time())
+
     def limited(self, s=A, **options):
         """A managed session that stopped at a limit whose reset lies just behind. Uses the real clock: hooks run in their own process."""
         self.now = time.time()
@@ -164,6 +173,7 @@ class Resume(Clients):
                                                       "background_tasks": [], "session_crons": []}}, OK | {"result": msg}])
         result = run.dispatch(self.store, A, "resume")
         self.assertEqual((result["status"], result["reason"]), ("partial", "limited"))
+        self.catch_up()
         self.assertEqual((self.why(), self.why("resume")), ("quota", "no-reset"))
         self.assertEqual(run.overview(self.store)["attention"][0]["code"], "reported-limit")
         self.assertFalse(self.g()["completed"])
@@ -202,6 +212,7 @@ class Resume(Clients):
         d = self.d()
         self.assertEqual((d["lease"], d["host"], d["incident"], d["conflict"], self.g()["completed"]), (None, "closed", None, False, True))
         self.assertEqual(self.record("resume")[0], "recovered")
+        self.catch_up()
         self.assertEqual(self.why("resume"), "goals-done")
 
     def test_permission_profiles(self):
@@ -219,6 +230,7 @@ class Resume(Clients):
             self.claude(usage={"result": self.usage_text(3, 40)}, rc=1, steps=([{"hook": "StopFailure", "fields": {"error": "rate_limit", "last_assistant_message": text}}] if via_hook else [])
                         + [OK | {"is_error": True, "result": text}])
             result = run.dispatch(self.store, A, "resume")
+            self.catch_up()
             self.assertEqual((result["reason"], self.d()["incident"]["kind"], self.why("resume")), ("limited", "seven_day", "grace"))
             self.store.put("cooldown", None)
             self.store.limits(resume_gap_minutes=1)
@@ -237,6 +249,7 @@ class Resume(Clients):
         self.assertLess(time.monotonic() - began, 10)
         self.assertEqual((result["status"], result["reason"]), ("partial", "paid"))
         inc = self.d()["incident"]
+        self.catch_up()
         self.assertEqual((inc["kind"], inc["reset_at"], self.d()["lease"], self.why("resume")), ("five_hour", reset, None, "grace"))      # goes on after the next reset
         self.limited(B)
         self.store.put("cooldown", None)
@@ -358,9 +371,11 @@ class Stream(Clients):
     def test_time_limit_and_lingering_child(self):
         start = time.monotonic()
         self.assertEqual(self.go("import time; time.sleep(60)", 1)[0], (None, "time"))
-        (code, why), got = self.go("import subprocess,sys; print('{\"a\":1}', flush=True); subprocess.Popen([sys.executable,'-c','import time; time.sleep(8)'])")
-        self.assertEqual((code, why, got), (0, None, [{"a": 1}]))
+        (code, why), got = self.go("import json,subprocess,sys; print(json.dumps({'kid': subprocess.Popen([sys.executable,'-c','import time; time.sleep(8)']).pid}), flush=True)")
+        self.assertEqual((code, why, len(got)), (0, None, 1))
         self.assertLess(time.monotonic() - start, 15)
+        self.assertTrue(w.alive(got[0]["kid"]))             # what a client leaves behind after its own regular end is not ours to stop
+        while w.alive(got[0]["kid"]): time.sleep(.1)        # Windows cannot remove a folder that a process still uses
 
     def test_global_stop(self):
         run.STOP.set()
@@ -501,7 +516,11 @@ class Review(Clients):
         self.assertEqual(self.calls("codex"), [])
         self.store.limits(broad_read=1)
         self.store.retry(A, "toy")
-        self.assertEqual(run.dispatch(self.store, A, "review", "toy")["isolation"], "read-only-sandbox")
+        result = run.dispatch(self.store, A, "review", "toy")
+        if os.name == "nt":              # its read-only commands can delete files, so there is no wide mode
+            self.assertEqual((result["status"], result["reason"], self.calls("codex")), ("hold", "isolation", []))
+            return
+        self.assertEqual(result["isolation"], "read-only-sandbox")
         self.assertIn("--sandbox read-only", " ".join(self.calls("codex")[0]["argv"]))
 
     def test_credentials_are_held_back(self):
@@ -666,7 +685,7 @@ class Loop(Clients):
     def test_terminal_loop(self):
         self.finished(rules={"monitor": False})
         said = []
-        with mock.patch.object(run.STOP, "wait", lambda seconds: time.sleep(.2)): run.watch(self.store, A, True, 10, tell=said.append)
+        with mock.patch.object(run, "rest", lambda seconds: time.sleep(.2)): run.watch(self.store, A, True, 10, tell=said.append)
         self.assertEqual([x["result"]["verdict"] for x in said if "result" in x], ["complete"])
         self.assertIsNone(self.store.meta("runner"))
         with self.problem("untracked"): run.watch(self.store, B, tell=said.append)
@@ -698,7 +717,9 @@ class Hooks(Clients):
         self.git(self.root, "init", "-q")
         # Test the repository's own exclude handling even when the developer's
         # global ignore file already covers .claude/settings.local.json.
-        self.git(self.root, "config", "--local", "core.excludesFile", os.devnull)
+        nothing = self.tmp / "no-excludes"               # Git for Windows does not accept the null device here
+        nothing.write_text("")
+        self.git(self.root, "config", "--local", "core.excludesFile", str(nothing))
         self.git(self.root, "add", "proof.txt")
         self.git(self.root, "commit", "-qm", "x")
         (self.root / "sub" / "deep").mkdir(parents=True)
@@ -715,16 +736,18 @@ class Hooks(Clients):
     def test_where_settings_live(self):
         self.assertEqual(setup.settings_root(self.root), self.root)
         self.repo()
-        self.assertEqual(setup.settings_root(self.root / "sub/deep"), self.root)
         tree = self.tmp / "tree"
         self.git(self.root, "worktree", "add", "-q", str(tree))
-        self.assertEqual(setup.settings_root(tree), self.root)
+        for folder in (self.root / "sub/deep", tree):
+            self.assertEqual(setup.project_root(folder), self.root)
+            # Claude Code for Windows reads the local settings of the start folder only.
+            self.assertEqual(setup.settings_root(folder), folder if os.name == "nt" else self.root)
         module = self.root / "module"
         module.mkdir()
         (self.root / ".git/modules/module").mkdir(parents=True)
         (module / ".git").write_text("gitdir: ../.git/modules/module\n")
-        self.assertEqual(setup.settings_root(module), module)
-        with mock.patch.object(P, "home", return_value=self.root): self.assertEqual(setup.settings_root(self.root / "sub"), self.root / "sub")
+        self.assertEqual((setup.settings_root(module), setup.project_root(module)), (module, module))
+        with mock.patch.object(P, "home", return_value=self.root): self.assertEqual(setup.project_root(self.root / "sub"), self.root / "sub")
 
     def test_install_keeps_everything_else(self):
         self.repo()
@@ -735,7 +758,7 @@ class Hooks(Clients):
         file.write_text(json.dumps(old, indent=4))
         file.chmod(0o640)
         self.assertEqual(setup.hooks_state(self.root, self.store.home)["state"], "other")
-        plan = setup.hooks_plan(self.root / "sub", self.store.home)
+        plan = setup.hooks_plan(self.root if os.name == "nt" else self.root / "sub", self.store.home)
         self.assertEqual((plan["file"], plan["replaces"], plan["exclude"]), (str(file), ["/old/state"], True))
         with self.problem("settings-changed"): setup.hooks_apply(self.root, self.store.home, expect="0")
         setup.hooks_apply(self.root, self.store.home, expect=plan["expect"])

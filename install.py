@@ -19,12 +19,13 @@ def stop(text):
 
 
 def write(path, text, mode):
+    from watch_core import replace
     tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
     try:
         # The Windows launcher already has CRLF. Never translate its LF a second time.
         tmp.write_text(text, encoding="utf-8", newline="")
         tmp.chmod(mode)
-        os.replace(tmp, path)
+        replace(tmp, path)
     finally: tmp.unlink(missing_ok=True)
 
 
@@ -68,6 +69,7 @@ def main():
     a = a.parse_args()
     if sys.version_info < (3, 10): stop("Python 3.10 or later is needed")
     if sys.prefix != sys.base_prefix: stop("use a Python outside of a virtual environment; hooks need one that stays")
+    import watch_core as core
     version = re.search(r'^VERSION = "([^"]+)"', (HERE / "watch_core.py").read_text(encoding="utf-8"), re.M)[1]
     prefix = a.prefix.expanduser().resolve()
     target, starter = prefix / "share/session-watch", prefix / "bin" / ("session-watch.cmd" if os.name == "nt" else "session-watch")
@@ -90,7 +92,7 @@ def main():
             if before: shutil.copy2(starter, backup / "starter")
         for name in FILES:
             (stage / name).chmod(0o600)
-            os.replace(stage / name, target / name)
+            core.replace(stage / name, target / name)
     compileall.compile_dir(target, maxlevels=0, quiet=1)
     for extra in sorted(p for p in target.glob("backup-*") if p.is_dir() and re.fullmatch(r"backup-\d{8}-\d{6}", p.name))[:-KEEP_BACKUPS]: shutil.rmtree(extra)
 
@@ -100,6 +102,8 @@ def main():
     else: write(starter, f"#!/bin/sh\n# Resume Then Review, written by install.py\numask 077\nexec {shlex.join([sys.executable, '-E', '-s', str(tool), '--home', str(home)])} \"$@\"\n", 0o755)
     facts = {"version": version, "python": sys.executable, "tool": str(tool), "home": str(home), "starter": str(starter)}
     write(target / "install.json", json.dumps(facts, ensure_ascii=False, indent=1) + "\n", 0o600)
+    # Earlier versions left the state directory with whatever access its parent folder has on Windows.
+    if home.is_dir() and not core.only_me(home): print(f"install: cannot limit access to {home}", file=sys.stderr)
     print(json.dumps(facts | {"backup": backup and str(backup)}))
 
 

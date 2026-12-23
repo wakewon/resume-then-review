@@ -266,7 +266,7 @@ function empty() {
 }
 
 function needCard(a) {
-  const x = a.session && sessionOf(a.session), project = view().projects.find(p => p.root === (x?.root || a.root));
+  const x = a.session && sessionOf(a.session), project = view().projects.find(p => p.root === (x?.root || a.project || a.root));
   const [sentence, buttons] = T.attention(a, x, view().now);
   const id = [a.code, a.session, a.goal, a.action, a.root].join('|');
   return h('article.need', {key: id}, h('div', null, h('small', null, [project?.name, x && nameOf(x)].filter(Boolean).join(' › ')), h('p', null, sentence)),
@@ -278,7 +278,7 @@ function needCard(a) {
 function answer(key, a, what, extra) {
   const session = a.session, goal = a.goal;
   switch (what) {
-    case 'hooks': return openHooks(extra.root);
+    case 'hooks': return openHooks(extra.root, false, extra.project);
     case 'arm': return openArm(session);
     case 'claude': return op(key, 'claude', {session, prompt: extra.prompt});
     case 'usage': return op(key, 'usage', {}, '额度已更新。');
@@ -459,19 +459,22 @@ function add() {
   const browse = () => act('folder', async () => pickRoot(await call('pick-folder')));
   if (!a.root) return h('section.box.hero', null, h('h1', null, '选择项目'), h('p', null, '选择会话所在的项目文件夹。'), btn('选择文件夹…', browse));
   const library = (S.lib?.root === a.root && S.lib.rows) || [], goals = library.filter(g => a.goals.has(g.spec.id));
-  const targets = [...a.picked].map(s => ({id: s, cwd: a.sessions?.find(y => y.session === s)?.cwd, name: a.sessions?.find(y => y.session === s)?.title || '会话 ' + s.slice(0, 8), tracked: sessionOf(s)})).concat(Array.from({length: a.fresh}, (_, i) => ({id: 'new' + i, name: a.fresh > 1 ? `新会话 ${i + 1}` : '新会话', fresh: true})));
+  const targets = [...a.picked].map(s => ({id: s, cwd: a.sessions?.find(y => y.session === s)?.cwd, hooks: a.sessions?.find(y => y.session === s)?.hooks, name: a.sessions?.find(y => y.session === s)?.title || '会话 ' + s.slice(0, 8), tracked: sessionOf(s)})).concat(Array.from({length: a.fresh}, (_, i) => ({id: 'new' + i, name: a.fresh > 1 ? `新会话 ${i + 1}` : '新会话', fresh: true})));
   const cell = (t, g) => !a.skip.has(t.id + '|' + g.spec.id) && !held(t, g);
   const held = (t, g) => t.tracked?.goals.some(y => y.id === g.spec.id && y.enabled && !y.finished && y.deadline > v.now);
   const plan = targets.map(t => ({t, list: goals.filter(g => cell(t, g))})).filter(x => x.list.length);
   const pairs = plan.reduce((n, x) => n + x.list.length, 0), ready = a.hooks?.state === 'ok';
-  const why = !targets.length ? '先选会话' : !goals.length ? '先选目标' : !pairs ? '没有新的组合' : !ready ? '先安装 Hook' : a.rules.review === 'gui-queue' && !a.rules.gui_thread ? '先填审阅会话 ID' : a.monitor && !a.options.external ? '先确认外部作业' : '';
+  // Sessions in a worktree or sub-folder may read settings of their own, which the project's hooks do not reach.
+  const apart = [...new Map(targets.filter(t => t.hooks && t.hooks.state !== 'ok').map(t => [t.hooks.root, t.hooks])).values()];
+  const why = !targets.length ? '先选会话' : !goals.length ? '先选目标' : !pairs ? '没有新的组合' : apart.length || !ready && targets.some(t => !t.hooks) ? '先安装 Hook' : a.rules.review === 'gui-queue' && !a.rules.gui_thread ? '先填审阅会话 ID' : a.monitor && !a.options.external ? '先确认外部作业' : '';
   return [
     h('section.box', null, h('h2', null, h('b.num', null, '1'), '项目'),
       h('div.row', null, choose(a.root, Object.fromEntries(places), pickRoot, {'aria-label': '项目'}), btn('其他文件夹…', browse, {kind: 'second', key: 'folder'})),
       h('p.path', null, short(a.root)),
       a.hooks && (ready ? h('p.quiet', null, dot('ok'), ' Hook 已就绪，会话事件会自动送到这里。')
         : h('div.note', null, h('p', null, a.hooks.message || (a.hooks.state === 'other' ? '这个项目的 Hook 指向另一个状态库，或者版本较旧。' : '这个项目还没有安装 Hook。没有它就收不到会话的开始、完成和额度事件。')), btn('查看并安装', () => openHooks(a.root), {key: 'hooks'})))),
-    h('section.box', null, h('h2', null, h('b.num', null, '2'), '会话', h('small', null, '可以多选')), sessionPicker(a)),
+    h('section.box', null, h('h2', null, h('b.num', null, '2'), '会话', h('small', null, '可以多选')), sessionPicker(a),
+      apart.map(p => h('div.note', {key: 'hooks' + p.root}, h('p', null, `选中的会话在 ${short(p.root)} 里运行，只读取那里的设置。那里的 Hook ${T.HOOKS[p.state] || '异常'}，收不到会话事件。`), btn('查看并安装', () => openHooks(p.root, false, a.root), {key: 'hooks'})))),
     h('section.box', null, h('h2', null, h('b.num', null, '3'), '目标', h('small', null, '每个目标单独判断完成、单独审阅')), goalPicker(a, library),
       targets.length && goals.length && targets.length + goals.length > 2 ? h('div.matrix', null, h('table', null,
         h('thead', null, h('tr', null, h('th', null, '哪个会话做哪个目标'), goals.map(g => h('th', {key: g.spec.id, scope: 'col'}, g.spec.title || g.spec.id)))),
@@ -654,14 +657,15 @@ function settings() {
     h('section.box', null, h('div.row.spread', null, h('h2', null, '运行检查'), btn(S.busy.has('doctor') ? '正在检查…' : '重新检查', runDoctor, {kind: 'second', key: 'doctor'})),
       S.doctor ? h('ul.checks', null, S.doctor.map((c, i) => {
         const [fact, advice] = T.checkText(c);
-        return h('li', {key: c.id + (c.root || i)}, dot(c.ok ? 'ok' : c.ok === null ? 'off' : 'you'), h('div', null, h('b', null, T.CHECK[c.id] || c.id, c.name && ` · ${c.name}`), h('span', null, [fact, advice].filter(Boolean).join('。'))), c.id === 'hooks' && !c.ok && c.state !== 'gone' && btn('查看并安装', () => openHooks(c.root), {kind: 'plain'}));
+        return h('li', {key: c.id + (c.root || i)}, dot(c.ok ? 'ok' : c.ok === null ? 'off' : 'you'), h('div', null, h('b', null, T.CHECK[c.id] || c.id, c.name && ` · ${c.name}`), h('span', null, [fact, advice].filter(Boolean).join('。'))), c.id === 'hooks' && !c.ok && c.state !== 'gone' && btn('查看并安装', () => openHooks(c.root, false, c.project !== c.root && c.project), {kind: 'plain'}));
       })) : h('p.quiet', null, '正在检查…'),
       h('p.quiet', null, `命令行部分 ${S.host.installed.version}，状态保存在 `, h('code', null, short(S.host.installed.home)), v.runner && `。自动步骤由窗口「${v.runner.label}」启动`, '。'),
       h('div.row', null, btn('重新安装命令行部分', reinstall, {kind: 'plain', key: 'install'}), btn('查看日志', () => call('log'), {kind: 'plain'}))),
     h('section.box', null, h('h2', null, '次数与额度上限'), h('p.quiet', null, '自动步骤用的是你自己的订阅额度，这些上限防止它们失控。'),
       h('div.limits', null, Object.entries(T.LIMIT).map(([k, [label, unit, help]]) => h('label', {key: k}, h('span', null, label, help && h('small', null, help)), h('span.row', null, h('input', {type: 'number', value: v.limits[k], min: 0, onchange: e => { const value = Number(e.target.value); op('limits', 'limits', {changes: {[k]: value}}, '已保存。').then(ok => { if (!ok) e.target.value = v.limits[k]; else call('look'); }); }}), unit)))),
       check('允许自动续跑使用付费额度', !!v.limits.paid_usage, on => op('limits', 'limits', {changes: {paid_usage: Number(on)}}, '已保存。').then(() => call('look')), '只在你的账号开启了付费额度（usage credits）时有区别。关闭时，套餐额度再次用完就停下，等下次重置。'),
-      check('Codex 不能只限定在审阅包内读取时，仍然送审', !!v.limits.broad_read, on => op('limits', 'limits', {changes: {broad_read: Number(on)}}, '已保存。').then(() => call('look')), '这样审阅过程中 Codex 可能读到审阅包以外的文件。一般不需要打开。')),
+      check('Codex 不能只限定在审阅包内读取时，仍然送审', !!v.limits.broad_read, on => op('limits', 'limits', {changes: {broad_read: Number(on)}}, '已保存。').then(() => call('look')),
+        S.host.windows ? 'Windows 上不提供：Codex 在那里的只读命令仍然能删除文件。请改用「在 Codex 应用里审阅」或「只准备审阅包」。' : '这样审阅过程中 Codex 可能读到审阅包以外的文件。一般不需要打开。', S.host.windows && !v.limits.broad_read)),
     h('section.box', null, h('h2', null, '预检网关', h('small', null, '可选')), h('p.quiet', null, '在会话设置中可另行开启阶段总结识别。送审前用一个便宜的模型看一眼最后的回复，拦下没有明确说全部完成的情况，省下一次审阅。它只能拦下，不能代替审阅。目标、验收项说明和最后的回复会发到你填写的地址。'),
       h('div.fields', null, field('协议', choose(g.provider, {anthropic: 'Anthropic Messages', openai: 'OpenAI Chat Completions'}, v2 => { g.provider = v2; draw(); })), field('认证方式', choose(g.auth, {bearer: 'Authorization: Bearer', 'x-api-key': 'x-api-key', 'api-key': 'api-key', 'x-goog-api-key': 'x-goog-api-key'}, v2 => { g.auth = v2; draw(); })),
         field('基础地址', h('input', {value: g.base, placeholder: 'https://gateway.example.com', oninput: type('base')}), '只填到域名或 /v1，不要包含具体接口路径。'), field('模型', h('input', {value: g.model, oninput: type('model')})), field('输出上限', h('input', {type: 'number', min: 16, max: 4096, value: g.max_tokens, oninput: type('max_tokens')}))),
@@ -670,8 +674,10 @@ function settings() {
         gw.stored && btn('更换密钥', () => op('gateway', 'gateway-test', {config: g, renew: true}, '测试通过。'), {kind: 'plain', key: 'gateway'}), gw.stored && btn('清除密钥', () => op('gateway', 'gateway-forget', {}, '密钥已清除。'), {kind: 'plain.danger', key: 'gateway'}))),
     h('section.box', null, h('h2', null, '项目'), v.projects.length ? h('ul.checks', null, v.projects.map(p => {
       const busy = v.sessions.some(x => x.root === p.root);
-      return h('li', {key: p.root}, dot(p.hooks.state === 'ok' ? 'ok' : 'off'), h('div', null, h('b', null, p.name), h('span', null, `${short(p.root)} · Hook ${T.HOOKS[p.hooks.state]}`)),
-        p.hooks.state !== 'gone' && (p.hooks.state === 'ok' ? btn('移除 Hook', () => openHooks(p.root, true), {kind: 'plain'}) : btn('查看并安装', () => openHooks(p.root), {kind: 'plain'})), !busy && btn('移出列表', () => op('drop' + p.root, 'project-drop', {root: p.root}, '已移出列表，项目文件没有变化。'), {kind: 'plain', key: 'drop' + p.root}));
+      return [h('li', {key: p.root}, dot(p.hooks.state === 'ok' ? 'ok' : 'off'), h('div', null, h('b', null, p.name), h('span', null, `${short(p.root)} · Hook ${T.HOOKS[p.hooks.state]}`)),
+        p.hooks.state !== 'gone' && (p.hooks.state === 'ok' ? btn('移除 Hook', () => openHooks(p.root, true), {kind: 'plain'}) : btn('查看并安装', () => openHooks(p.root), {kind: 'plain'})), !busy && btn('移出列表', () => op('drop' + p.root, 'project-drop', {root: p.root}, '已移出列表，项目文件没有变化。'), {kind: 'plain', key: 'drop' + p.root})),
+        (p.folders || []).map(f => h('li', {key: f.root}, dot(f.hooks.state === 'ok' ? 'ok' : f.needed ? 'you' : 'off'), h('div', null, h('b', null, `${p.name} · 会话目录`), h('span', null, `${short(f.root)} · Hook ${T.HOOKS[f.hooks.state] || '异常'}`)),
+          f.hooks.state === 'ok' ? btn('移除 Hook', () => openHooks(f.root, true, p.root), {kind: 'plain'}) : btn('查看并安装', () => openHooks(f.root, false, p.root), {kind: 'plain'})))];
     })) : h('p.quiet', null, '还没有项目。')),
     h('section.box', null, h('h2', null, '清理'), h('p.quiet', null, '审阅包里有当时的证据文件副本。旧的可以删除，每次审阅的结论会保留。'),
       h('div.row', null, btn('删除 30 天前的审阅材料', () => op('purge', 'purge', {days: 30}, r => `删除了 ${r.folders} 个文件夹，${(r.bytes / 1048576).toFixed(1)} MB。`), {kind: 'second', key: 'purge'}))),
@@ -690,14 +696,16 @@ function drawDialog() {
 }
 const shut = () => { dialog = null; draw(); };
 
-function openHooks(root, remove = false) {
+// `project`: set when `root` is the folder of a session inside that project, not a project of its own.
+function openHooks(root, remove = false, project = null) {
   return act('hooks', async () => {
     const plan = await call('hooks-plan', {root, remove});
     const lines = (plan.before || '').split('\n'), next = (plan.after || '').split('\n');
     const apply = () => act('apply', async () => {
       await call('hooks-apply', {root, expect: plan.expect, remove});
-      if (!remove) await call('project-add', {root});
+      if (!remove && !project) await call('project-add', {root});
       if (S.add?.root === root) S.add.hooks = {state: remove ? 'none' : 'ok'};
+      if (project && S.add?.root === project) await loadSessions();
       if (S.doctor) runDoctor();
       dialog = null;
     }, remove ? 'Hook 已移除。' : 'Hook 已安装。正在运行的会话会自动加载。');

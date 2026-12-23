@@ -55,8 +55,8 @@ try {
     }
     Assert-CleanCheckout
 
-    & $python.Source @flags -m unittest test_regressions.Paths.test_windows_native_paths_and_hook_json test_run.Hooks.test_installed_command
-    if ($LASTEXITCODE -ne 0) { throw 'Hook stdin or native client path self-test failed.' }
+    & $python.Source @flags -m unittest test_regressions.Paths.test_windows_native_paths_and_hook_json test_run.Hooks.test_installed_command test_windows.Processes.test_stop_ends_a_grandchild_without_a_living_parent
+    if ($LASTEXITCODE -ne 0) { throw 'Hook stdin, native client path or process clean-up self-test failed.' }
     $version = (Get-Content -Raw -Encoding UTF8 -LiteralPath 'vscode/package.json' | ConvertFrom-Json).version
     $vsix = Join-Path $PWD.Path "local_assets/resume-then-review-$version.vsix"
     & $python.Source @flags build_vsix.py $vsix

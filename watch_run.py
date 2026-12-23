@@ -30,6 +30,10 @@ def env_for_client(extra=None):
 
 
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+# On Windows the ChatGPT desktop app keeps its client in one folder per build, and the editor extension brings its own.
+# Neither is on PATH.
+COPIES = {"codex": (("LOCALAPPDATA", "OpenAI/Codex/bin/*/codex.exe"),
+                    ("USERPROFILE", ".vscode*/extensions/openai.chatgpt-*/bin/windows-*/codex.exe"))}
 
 
 def windows_executable(name, directories, fallbacks):
@@ -40,9 +44,22 @@ def windows_executable(name, directories, fallbacks):
     return next((str(p) for p in choices if p.is_file()), None)
 
 
+def windows_copy(name):
+    """The newest copy that an official app installed for this user."""
+    for variable, pattern in COPIES.get(name, ()):
+        base = P(os.environ.get(variable) or ".")
+        found = []
+        with contextlib.suppress(OSError):
+            for f in base.glob(pattern) if base.is_absolute() else ():
+                with contextlib.suppress(OSError):          # an update can remove a folder while we look
+                    if f.is_file(): found.append((f.stat().st_mtime, str(f)))
+        if found: return max(found)[1]
+    return None
+
+
 def locate(name):
     if os.name == "nt":
-        found = windows_executable(name, os.get_exec_path(), PLACES[name])
+        found = windows_executable(name, os.get_exec_path(), PLACES[name]) or windows_copy(name)
         if not found: raise Problem("no-" + name, "use a native .exe installation")
         return found
     found = shutil.which(name)
@@ -52,14 +69,98 @@ def locate(name):
     return found
 
 
+class Job:
+    """Windows: holds a client and everything it starts, also processes whose own parent has already gone. If this program dies,
+    the system ends the client too, so it never goes on unattended. Elsewhere the process group does this and `handle` stays None."""
+    def __init__(self, proc=None):
+        self.handle = None
+        if proc is None: return
+        import ctypes
+        from ctypes import wintypes
+        class Basic(ctypes.Structure):
+            _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64), ("flags", wintypes.DWORD), ("low", ctypes.c_size_t),
+                        ("high", ctypes.c_size_t), ("count", wintypes.DWORD), ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD), ("scheduling", wintypes.DWORD)]
+        class Extended(ctypes.Structure):
+            _fields_ = [("basic", Basic), ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+        self.limits, self.api = Extended(), ctypes.WinDLL("kernel32", use_last_error=True)
+        self.api.CreateJobObjectW.argtypes, self.api.CreateJobObjectW.restype = [ctypes.c_void_p, wintypes.LPCWSTR], wintypes.HANDLE
+        self.api.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        self.api.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        self.api.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        self.api.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p]
+        self.api.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.handle = self.api.CreateJobObjectW(None, None)
+        if self.handle and not (self._limit(0x2000) and self.api.AssignProcessToJobObject(self.handle, int(proc._handle))): self.close()     # KILL_ON_JOB_CLOSE
+
+    def guard(self, on):
+        """Whether the system ends the client and its children if this program dies."""
+        if self.handle: self._limit(0x2000 if on else 0)
+
+    def _limit(self, flags):
+        import ctypes
+        self.limits.basic.flags = flags
+        return self.api.SetInformationJobObject(self.handle, 9, ctypes.byref(self.limits), ctypes.sizeof(self.limits))
+
+    def end(self):
+        """Ends all of it and waits until nothing is left. Leaving takes Windows a moment, longer on a busy computer."""
+        if not self.handle: return False
+        import ctypes
+        class Members(ctypes.Structure): _fields_ = [("assigned", ctypes.c_uint32), ("count", ctypes.c_uint32), ("ids", ctypes.c_size_t * 1024)]
+        members, end = Members(), time.monotonic() + 10
+        self.api.QueryInformationJobObject(self.handle, 3, ctypes.byref(members), ctypes.sizeof(members), None)     # JobObjectBasicProcessIdList
+        if not self.api.TerminateJobObject(self.handle, 1): return False
+        while time.monotonic() < end and any(map(core.alive, members.ids[:members.count])): time.sleep(.01)
+        return True
+
+    def close(self):
+        """Whatever a client left running after its own regular end goes on without it, as on other systems."""
+        if self.handle:
+            self._limit(0)
+            self.api.CloseHandle(self.handle)
+            self.handle = None
+
+
+def start(argv, **options):
+    """Start a client: (process, job). On Windows it stays suspended until the job holds it. Otherwise a busy computer
+    could let it run first, and whatever it starts in that moment would escape every later stop."""
+    if os.name != "nt": return subprocess.Popen(argv, start_new_session=True, **options), Job()
+    import ctypes
+    from ctypes import wintypes
+    proc = subprocess.Popen(argv, creationflags=HIDDEN | 0x4, **options)         # CREATE_SUSPENDED
+    job, go = Job(proc), ctypes.WinDLL("ntdll").NtResumeProcess                  # subprocess has closed the thread handle that ResumeThread would need
+    go.argtypes, go.restype = [wintypes.HANDLE], ctypes.c_long
+    if go(int(proc._handle)) < 0:
+        proc.kill()
+        job.close()
+        raise OSError("the client could not be resumed")
+    return proc, job
+
+
 def capture(argv, timeout=20, text=None, cwd=None):
     """One short official command, without a shell."""
     feed = {"input": text} if text is not None else {"stdin": subprocess.DEVNULL}
     try:
+        if os.name == "nt": return capture_windows(argv, timeout, text, cwd)
         return subprocess.run(argv, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout,
-                              cwd=cwd, env=env_for_client(), creationflags=HIDDEN, **feed)
+                              cwd=cwd, env=env_for_client(), **feed)
     except subprocess.TimeoutExpired: raise Problem("client-timeout", f"{P(argv[0]).name} did not answer in time") from None
     except OSError: raise Problem("client-start", f"{P(argv[0]).name} could not be started") from None
+
+
+def capture_windows(argv, timeout, text, cwd):
+    """`subprocess.run` ends only the client itself when the time is up. It then waits for its pipes without any limit there,
+    and anything the client had started keeps them open."""
+    pipe = subprocess.PIPE
+    proc, job = start(argv, stdin=subprocess.DEVNULL if text is None else pipe, stdout=pipe, stderr=pipe, encoding="utf-8",
+                      errors="replace", cwd=cwd, env=env_for_client())
+    try:
+        out, err = proc.communicate(text, timeout)
+        return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+    except BaseException:
+        end_process(proc, job)
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError): proc.communicate(timeout=2)
+        raise
+    finally: job.close()
 
 
 def client_version(name):
@@ -75,10 +176,10 @@ def signed_in(name):
     except (ValueError, AttributeError): return False
 
 
-def agents(ignore_pid=None):
+def agents(ignore_pid=None, timeout=20):
     """Live sessions by id from `claude agents`, the documented way to read session state from outside; None if unavailable."""
     try:
-        p = capture([locate("claude"), "agents", "--json", "--all"], cwd=P.home(), timeout=4 if ignore_pid else 20)
+        p = capture([locate("claude"), "agents", "--json", "--all"], cwd=P.home(), timeout=timeout)
         rows = json.loads(p.stdout) if p.returncode == 0 else None
     except (Problem, ValueError): return None
     if not isinstance(rows, list): return None
@@ -202,8 +303,11 @@ def refresh_usage(store, sessions):
 
 # ---------------------------------------------------------------- one bounded client run
 
-def end_process(proc):
+def end_process(proc, job=None):
     """Stop only the client this process started, together with what that client started."""
+    if job and job.end():
+        with contextlib.suppress(subprocess.TimeoutExpired): proc.wait(10)
+        if proc.poll() is not None: return
     def send(sig):
         with contextlib.suppress(ProcessLookupError, PermissionError):
             if os.name != "nt":
@@ -223,13 +327,13 @@ def end_process(proc):
             with contextlib.suppress(subprocess.TimeoutExpired): proc.wait(5)
 
 
-def stream(argv, cwd, text, on_event, seconds, stopping=None, extra=None, started=None, stderr=None):
+def stream(argv, cwd, text, on_event, seconds, stopping=None, extra=None, started=None, stderr=None, spare=None):
     """Start a client, give it `text` on stdin and pass each JSON line of its output to `on_event`.
-    `on_event` may return the wall-clock time until which the client says it waits. Returns (exit code, reason we ended it)."""
-    lines = queue.Queue(maxsize=64)
+    `on_event` may return the wall-clock time until which the client says it waits. Returns (exit code, reason we ended it).
+    `spare`: true if the client may have started registered external jobs, which a stop must not take down with it."""
+    lines, why = queue.Queue(maxsize=64), None
     with open(stderr or os.devnull, "wb") as err:
-        proc = subprocess.Popen(argv, cwd=cwd, env=env_for_client(extra), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=err, start_new_session=os.name != "nt", creationflags=HIDDEN)
+        proc, job = start(argv, cwd=cwd, env=env_for_client(extra), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
     def feed():
         with contextlib.suppress(OSError):
             proc.stdin.write(text.encode("utf-8"))
@@ -247,6 +351,9 @@ def stream(argv, cwd, text, on_event, seconds, stopping=None, extra=None, starte
                 if whole and complete: send(raw)
                 whole = complete                     # drop every piece of an oversized line
         send(b"")
+    def keep():
+        with contextlib.suppress(Exception): return bool(spare and spare())       # an unreadable record must not prevent the stop
+        return False
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
     threading.Thread(target=feed, daemon=True).start()
@@ -266,17 +373,23 @@ def stream(argv, cwd, text, on_event, seconds, stopping=None, extra=None, starte
             elif proc.poll() is not None:
                 gone += 1                            # a grandchild may keep the pipe open after the client has left
                 if gone > 6: break
-            if STOP.is_set(): return None, "stopped"
-            if now > end: return None, "time"
-            if stopping and now >= check:
+            if STOP.is_set(): why = "stopped"
+            elif now > end: why = "time"
+            elif stopping and now >= check:
                 check = now + 1
+                job.guard(not keep())
                 reason = stopping()
-                if reason: return None, reason if isinstance(reason, str) else "stopped"
+                if reason: why = reason if isinstance(reason, str) else "stopped"
+            if why: return None, why
         try: return proc.wait(15), None
-        except subprocess.TimeoutExpired: return None, "time"
+        except subprocess.TimeoutExpired:
+            why = "time"
+            return None, why
     finally:
         cancelled.set()
-        end_process(proc)
+        # After a stop nothing of the client may stay, even if it left by itself in the same moment.
+        if why or proc.poll() is None: end_process(proc, None if keep() else job)
+        job.close()
         reader.join(2)
 
 
@@ -346,7 +459,8 @@ def run_claude(store, s, token, argv, cwd, text, seconds, stopping=None, stderr=
     wait = max(0, int(store.limits()["wait_hours"] * 3600_000))
     extra = {"WATCH_OWNER": token, "CLAUDE_CODE_RETRY_WATCHDOG": "1", "CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS": "1800000",
              "CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS": str(max(1, wait)), "CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS": "1800000"}
-    code, ended = stream(argv, cwd, text, on_event, seconds, lambda: seen["paid"] or (stopping and stopping()), extra, lambda pid: store.lease_pid(s, token, pid), stderr)
+    code, ended = stream(argv, cwd, text, on_event, seconds, lambda: seen["paid"] or (stopping and stopping()), extra, lambda pid: store.lease_pid(s, token, pid), stderr,
+                         spare=lambda: bool(store.get(s)[1]["jobs"]))
     r = seen["result"] or {}
     facts = {"turns": r.get("num_turns"), "exit": code}
     denied = sorted({str(x.get("tool_name"))[:60] for x in r.get("permission_denials") or () if isinstance(x, dict)})
@@ -390,7 +504,8 @@ def stop_resume(store, q, worker=None):
         if not d["enabled"]: return "disabled"
         if time.monotonic() < next_list: return False
         next_list = time.monotonic() + 5
-        live = agents(ignore_pid=d["pids"][-1])
+        # Short at first, so that a stop is not held up. A computer that is merely slow must not end a healthy run, so it gets longer.
+        live = agents(ignore_pid=d["pids"][-1], timeout=4 * 2 ** failures)
         if live is None:
             failures += 1
             return "no-list" if failures >= 3 else False
@@ -401,6 +516,13 @@ def stop_resume(store, q, worker=None):
         if store.idle_client(d, other) != q.context["agent"]["idle"]["client"]: return "conflict"
         return False
     return check
+
+
+def session_folder(d):
+    """Where the client starts. Never follow a link or junction that has taken the place of the recorded folder."""
+    folder = core.working_dir(d)
+    if not core.in_place(folder): raise Problem("folder-moved", "the session folder was moved or now leads elsewhere")
+    return folder
 
 
 def resume(store, s, live=True, *, automatic=False):
@@ -414,9 +536,10 @@ def resume(store, s, live=True, *, automatic=False):
         refresh_usage(store, [store.get(s)[1]])
         why = store.check(s, "resume", agents=listing)
     if why or not live: return why or gate("ready")
+    session_folder(store.get(s)[1])
     if s in (listing or {}) and store.get(s)[1]["when_open"] == "idle":
         import watch_setup
-        if watch_setup.hooks_state(store.get(s)[1]["root"], store.home)["state"] != "ok":
+        if watch_setup.session_hooks(store.get(s)[1], store.home)["state"] != "ok":
             raise Problem("hooks-required", "update the project hooks before continuing an idle session")
     need_claude()
     if not signed_in("claude"): return gate("login", client="claude")
@@ -437,14 +560,15 @@ def resume(store, s, live=True, *, automatic=False):
     status, success, facts = None, False, {"reason": "interrupted"}
     try:
         core.private(folder)
-        success, facts = run_claude(store, worker, q.id, [cli, *claude_args(d, True), "--resume", s, *copy], core.working_dir(d),
+        success, facts = run_claude(store, worker, q.id, [cli, *claude_args(d, True), "--resume", s, *copy], session_folder(d),
                                     resume_prompt(d, q.context["incident"]), RUN_SECONDS, stop_resume(store, q, worker), folder / "stderr.txt")
         current = store.get(worker)[1]
         if current["conflict"] or not current["enabled"]:
             success, facts = False, facts | {"reason": "conflict" if current["conflict"] else "disabled"}
-    except OSError:
+    except (OSError, Problem) as ex:
+        if isinstance(ex, Problem) and ex.code != "folder-moved": raise
         store.undo(q, worker)
-        status, facts = "failed", {"reason": "client-start"}
+        status, facts = "failed", {"reason": getattr(ex, "code", "client-start")}
     finally:
         if status is None:         # the client has ended by now, whatever went wrong on our side
             released = store.release(worker, q.id, success=success, partial=facts.get("reason") == "max-turns", denied=bool(facts.get("denied")))
@@ -477,17 +601,17 @@ def run_owned(store, s, new, prompt, allow_existing=False, headless=False):
     if "cwd" not in d:
         store.reap(listing)
         _, d = store.get(s)
-    cli = locate("claude")
+    cli, folder = locate("claude"), session_folder(d)
     token = store.lease(s, headless=headless, interactive_new=new and not headless)
     argv = [cli, *claude_args(d, headless), "--session-id" if new else "--resume", s]
     if headless:
         success = False
-        try: success, facts = run_claude(store, s, token, argv, core.working_dir(d), prompt, RUN_SECONDS)
+        try: success, facts = run_claude(store, s, token, argv, folder, prompt, RUN_SECONDS)
         finally: store.release(s, token, success=success)
         return 0 if success else 1
     code = None
     try:
-        proc = subprocess.Popen(argv + (["--", prompt] if prompt else []), cwd=core.working_dir(d), env=env_for_client({"WATCH_OWNER": token}))
+        proc = subprocess.Popen(argv + (["--", prompt] if prompt else []), cwd=folder, env=env_for_client({"WATCH_OWNER": token}))
         try:
             store.lease_pid(s, token, proc.pid)
             while code is None:
@@ -542,13 +666,30 @@ def prepare_packet(store, q):
     return packet, payload
 
 
+def confined():
+    """The packet-only profile. On Windows only one of Codex's back ends can confine reads to a folder; the others refuse to start such
+    a command. `codex exec` ignores the user's settings here, so the test and the review both name that back end."""
+    return (*PROFILE, "-c", 'windows.sandbox="mxc"') if os.name == "nt" else PROFILE
+
+
 def isolated(cli, packet, outside):
     """Prove on this machine that the packet-only profile reads the packet and not the file `outside`."""
-    def readable(path):
+    system = P(os.environ.get("SystemRoot", "C:/Windows")) / "System32"
+    # findstr /m prints at most the file name, so nothing of the outside file is passed on.
+    show = [str(system / "findstr.exe"), "/m", "^"] if os.name == "nt" else ["/bin/cat"]
+    def command(*argv):
         with contextlib.suppress(Problem):
-            return capture([cli, "sandbox", *PROFILE, "-P", "packet_review", "-C", str(packet), "--", "/bin/cat", str(path)], 20, cwd=packet).returncode == 0
+            return capture([cli, "sandbox", *confined(), "-P", "packet_review", "-C", str(packet), "--", *argv], 20, cwd=packet).returncode
         return None
-    return readable(packet / "request.json") is True and readable(outside) is False
+    if command(*show, str(packet / "request.json")) != 0 or command(*show, str(outside)) in (0, None): return False
+    if os.name != "nt": return True
+    # Codex's older back ends for Windows call themselves read-only and still let a command delete files.
+    guard = P(packet) / ("guard-" + new_id())
+    guard.write_text("x")
+    try:
+        command(str(system / "cmd.exe"), "/d", "/c", "del", "/q", guard.name)
+        return guard.exists()
+    finally: guard.unlink(missing_ok=True)
 
 
 def codex_args(cli, packet, strong):
@@ -559,7 +700,7 @@ def codex_args(cli, packet, strong):
     off = [x for name in UNUSED if name in known for x in ("--disable", name)]
     # The user's own rules may allow commands such as `docker run` outside the sandbox, so they are not loaded.
     return [cli, "exec", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--json",
-            *(PROFILE if strong else ("--sandbox", "read-only")), "-c", 'approval_policy="never"', "-c", 'web_search="disabled"', *off,
+            *(confined() if strong else ("--sandbox", "read-only")), "-c", 'approval_policy="never"', "-c", 'web_search="disabled"', *off,
             "--output-schema", str(packet / "schema.json"), "--output-last-message", str(packet / "verdict.json"), "-"]
 
 
@@ -585,7 +726,8 @@ def codex_review(store, q, packet):
     cli = locate("codex")
     atomic(packet / "schema.json", j(SCHEMA))
     strong = isolated(cli, packet, store.db)
-    if not strong and not store.limits()["broad_read"]: raise Problem("isolation", "this Codex version cannot be limited to the review folder")
+    # No wide mode on Windows: there a "read-only" command could delete files anywhere in the user's folders.
+    if not strong and (os.name == "nt" or not store.limits()["broad_read"]): raise Problem("isolation", "this Codex version cannot be limited to the review folder")
     seen = {"thread": None, "done": False, "failed": False, "message": ""}
     def on_event(x):
         kind = x.get("type")
@@ -909,6 +1051,13 @@ def tick(store, s, live=False, judge=None):
     return result
 
 
+def rest(seconds):
+    """STOP.wait. On Windows a blocked wait holds back Ctrl-C until it ends, so it is done in short pieces there."""
+    end = time.monotonic() + seconds
+    while not STOP.wait(max(0, end - time.monotonic()) if os.name != "nt" else min(.5, max(0, end - time.monotonic()))):
+        if time.monotonic() >= end: return
+
+
 def watch(store, only=None, live=False, interval=30, judge=None, tell=print):
     """Terminal version of the extension's loop. `only`: one session the user named, regardless of its monitor switches."""
     me, busy, told = new_id(), {}, {}
@@ -941,7 +1090,7 @@ def watch(store, only=None, live=False, interval=30, judge=None, tell=print):
                 while not STOP.wait(1) and time.monotonic() < end:
                     if store.db.stat().st_mtime_ns != stamp: break
             else:
-                STOP.wait(delay)
+                rest(delay)
         for thread in busy.values():
             while thread.is_alive(): thread.join(1)
     except BaseException:

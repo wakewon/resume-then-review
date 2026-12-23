@@ -7,7 +7,7 @@ import contextlib, errno, hashlib, json, os, pathlib, re, sqlite3, stat, time, u
 from collections import namedtuple
 
 NAME = "Resume Then Review"
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 SCHEMA = 2
 P = pathlib.Path
 
@@ -89,12 +89,57 @@ def private(folder):
     return folder
 
 
+def state_folder(home):
+    fresh = not home.exists()
+    private(home)
+    if fresh: only_me(home)
+    return home
+
+
+def only_me(folder):
+    """Windows: nobody but this user, the system and administrators may open the state directory. Older Python versions ignore the
+    mode of mkdir there, and a home folder can be open to others, such as the accounts of a sandbox. False if it could not be set."""
+    if os.name != "nt": return True
+    import ctypes
+    from ctypes import wintypes
+    kernel, security = (ctypes.WinDLL(x, use_last_error=True) for x in ("kernel32", "advapi32"))
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    security.SetNamedSecurityInfoW.argtypes = [wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD] + [ctypes.c_void_p] * 4
+    token, size, name, rules, dacl = wintypes.HANDLE(), wintypes.DWORD(), ctypes.c_wchar_p(), ctypes.c_void_p(), ctypes.c_void_p()
+    present, defaulted = wintypes.BOOL(), wintypes.BOOL()
+    if not security.OpenProcessToken(wintypes.HANDLE(kernel.GetCurrentProcess()), 0x8, ctypes.byref(token)): return False      # TOKEN_QUERY
+    try:
+        security.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))                                                     # TokenUser
+        user = ctypes.create_string_buffer(size.value)
+        if not security.GetTokenInformation(token, 1, user, size, ctypes.byref(size)): return False
+        if not security.ConvertSidToStringSidW(ctypes.c_void_p.from_buffer(user), ctypes.byref(name)): return False
+        text = f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{name.value})"
+        if not security.ConvertStringSecurityDescriptorToSecurityDescriptorW(text, 1, ctypes.byref(rules), None): return False
+        try:
+            if not security.GetSecurityDescriptorDacl(rules, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)): return False
+            return security.SetNamedSecurityInfoW(str(folder), 1, 0x80000004, None, None, dacl, None) == 0                      # a protected DACL
+        finally: kernel.LocalFree(rules)
+    finally:
+        kernel.LocalFree(ctypes.cast(name, ctypes.c_void_p))
+        kernel.CloseHandle(token)
+
+
+def replace(source, target):
+    """Windows refuses while a scanner, an indexer or a client has the target open, usually for a moment."""
+    for pause in (.02, .05, .1, .2, .4, .8, None):
+        try: return os.replace(source, target)
+        except PermissionError:
+            if os.name != "nt" or pause is None: raise
+            time.sleep(pause)
+
+
 def atomic(path, text):
     tmp = path.with_name(path.name + "." + new_id() + ".tmp")
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f: f.write(text)
-        os.replace(tmp, path)
+        with os.fdopen(fd, "wb") as f: f.write(text if isinstance(text, bytes) else text.encode("utf-8"))
+        replace(tmp, path)
     finally:
         if tmp.exists(): tmp.unlink()
 
@@ -118,8 +163,14 @@ def working_dir(d):
     return d.get("cwd") or d["root"]
 
 
+def in_place(folder):
+    """Folders are recorded with every link resolved. A link or junction in their place now would lead to other files."""
+    same = lambda p: os.path.normcase(str(p))
+    return os.path.isdir(folder) and same(os.path.realpath(folder)) == same(folder)
+
+
 def alive(pid):
-    """False only when the process is certainly gone."""
+    """False only when the process is certainly gone. Every id asked about was recorded by a process of this user."""
     if not isinstance(pid, int) or pid <= 0: return False
     if os.name == "nt":
         # Never send signal 0 on Windows. A process handle is signalled after exit.
@@ -128,7 +179,8 @@ def alive(pid):
         api = ctypes.WinDLL("kernel32", use_last_error=True)
         api.OpenProcess.restype = wintypes.HANDLE
         handle = api.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
-        if not handle: return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER: nonexistent PID
+        # 87: there is no such process. 5: it belongs to another account, so Windows has given our old id to a service.
+        if not handle: return ctypes.get_last_error() not in (87, 5)
         try: return api.WaitForSingleObject(wintypes.HANDLE(handle), 0) != 0
         finally: api.CloseHandle(wintypes.HANDLE(handle))
     try: os.kill(pid, 0)
@@ -177,7 +229,7 @@ def owner_fields():
 def log_hook_error(home, ex, event=None):
     """Hooks must stay silent towards Claude, so failures go to a small local log that `doctor` reads."""
     path = P(home).expanduser() / "hook-errors.log"
-    private(path.parent)
+    state_folder(path.parent)
     line = j({"ts": time.time(), "event": event if event in EVENTS + TOOL_EVENTS else None,
               "error": type(ex).__name__}) + "\n"
     with contextlib.suppress(FileNotFoundError):
@@ -208,6 +260,17 @@ def safe_parts(name):
     return q.parts
 
 
+def opened_path(f):
+    """Windows: where an open file really is, or None if the file system cannot tell."""
+    import ctypes, msvcrt
+    from ctypes import wintypes
+    ask = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+    ask.argtypes, ask.restype = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD], wintypes.DWORD
+    path = ctypes.create_unicode_buffer(32768)
+    if not 0 < ask(msvcrt.get_osfhandle(f.fileno()), path, len(path), 0) < len(path): return None
+    return re.sub(r"^\\\\\?\\(UNC\\)?", lambda m: "\\\\" if m[1] else "", path.value)
+
+
 def read_evidence(root, name, limit=MAX_FILE):
     """Open every component without following links, so a swap after validation cannot redirect the read."""
     parts = safe_parts(name)
@@ -235,7 +298,12 @@ def read_evidence(root, name, limit=MAX_FILE):
                 cur = cur / part
                 if is_link(cur): raise Problem("file-kind", "symlink evidence not permitted", file=name)
             if not cur.is_file(): raise FileNotFoundError(name)
-            with cur.open("rb") as f: data = f.read(limit + 1)
+            with cur.open("rb") as f:
+                # What counts is the file that is open now. A folder swapped after the check above, a short 8.3 name
+                # or a trailing dot would all lead to another file than the one that was agreed.
+                real = opened_path(f) or os.path.realpath(cur)
+                if os.path.normcase(real) != os.path.normcase(str(cur)): raise Problem("file-kind", "evidence path leads elsewhere", file=name)
+                data = f.read(limit + 1)
     except (FileNotFoundError, NotADirectoryError): raise Problem("file-missing", "evidence file is missing", file=name) from None
     except OSError as ex:
         if ex.errno == errno.ELOOP: raise Problem("file-kind", "symlink evidence not permitted", file=name) from None
@@ -289,8 +357,10 @@ def wanted_files(spec):
 def inspect_goal(root, spec):
     """Read the agreed files once and test every criterion: (files, problems by file, problem or None by criterion)."""
     files, problems, checks, total = {}, {}, {}, 0
+    here = in_place(root)
     for name in wanted_files(spec):
         try:
+            if not here: raise Problem("folder-moved", "the session folder was moved or now leads elsewhere", file=name)
             data = read_evidence(root, name)
             total += len(data)
             if total > MAX_BUNDLE: raise Problem("bundle-large", "evidence is larger than 5 MB in total", file=name)
@@ -642,7 +712,7 @@ class Store:
     def __init__(self, home, clock=time.time, timeout=10):
         self.home = P(home).expanduser().resolve()
         self.clock, self.timeout = clock, timeout
-        self.db = private(self.home) / "watch.db"
+        self.db = state_folder(self.home) / "watch.db"
         if not self.db.exists():
             with contextlib.suppress(FileExistsError): os.close(os.open(self.db, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         self._migrate()

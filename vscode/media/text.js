@@ -64,9 +64,10 @@
     'no-claude': '找不到 Claude Code 命令行程序 claude。', 'no-codex': '找不到 Codex 命令行程序 codex。', login: d => (d.client === 'codex' ? 'Codex' : 'Claude Code') + ' 还没有登录。', 'run-login': 'Claude Code 在后台运行时没有可用的登录。请在终端运行 claude 确认登录；登录正常的话，可能是新版本的后台模式不再使用订阅登录', paid: '套餐额度又用完了，再继续会用到付费额度，所以先停下，等重置后再继续',
     'hooks-required': '请先安装或更新项目 Hook。', 'client-closed': '原客户端已关闭，请核对会话进度。', conflict: '检测到其他客户端接管，请核对进度。',
     'old-claude': 'Claude Code 版本过旧，需要 2.1.335 或更新。请先在终端运行 claude update。',
+    'folder-moved': '会话的工作目录已移走，或者现在指向别处。请核对后在实际目录里打开会话。',
     'client-timeout': '官方程序没有及时响应。', 'client-start': '官方程序启动失败。', 'client-failed': 'Claude Code 异常退出。', 'no-list': 'Claude Code 没有返回会话列表。',
     'usage-failed': '没有读到额度。', 'usage-model-call': '这个版本的 Claude Code 读额度会消耗额度，已停用读取。', 'usage-format': '额度报告的格式变了，暂时识别不了。', 'too-soon': '刚刚读过，请 30 秒后再试。',
-    credential: d => `审阅材料里像是有密钥：${d.file || ''}`, isolation: '这台机器上的 Codex 不能只限定在审阅包内读取，为安全起见没有送审。', verdict: 'Codex 没有给出可用的结论。', 'codex-queue': 'Codex 没有接收排队消息。',
+    credential: d => `审阅材料里像是有密钥：${d.file || ''}`, isolation: '这台机器上的 Codex 不能只限定在审阅包内读取，为安全起见没有送审。可以把审阅方式改为「在 Codex 应用里审阅」或「只准备审阅包」。', verdict: 'Codex 没有给出可用的结论。', 'codex-queue': 'Codex 没有接收排队消息。',
     'codex-limit': 'Codex 的额度用完了。', 'codex-failed': 'Codex 没有完成审阅。',
     'judge-missing': '开启了预检，但还没配置网关。', 'judge-failed': '预检网关没有返回结果。', 'judge-veto': '预检认为回复没有明确说全部完成。',
     'settings-link': '项目的 .claude 或设置文件是链接，没有写入。', 'settings-file': '项目设置文件不是普通文件，或者过大。', 'settings-json': '项目设置文件里有注释或格式错误，没有写入。', 'hooks-disabled': '项目设置关闭了 Hook（disableAllHooks）。',
@@ -222,7 +223,7 @@
     const g = x?.goals.find(y => y.id === a.goal), name = g ? `「${g.title || g.id}」` : '';
     const go = ['在 Claude Code 中打开', 'claude', {prompt: ''}], proceed = ['继续这个会话', 'claude', {prompt: '额度已经恢复。请先核对上次停下的位置和现有文件，再从那里继续，不要重复已完成的步骤。'}];
     switch (a.code) {
-      case 'hooks': return [`Hook ${HOOKS[a.state] || '异常'}，收不到会话事件，监控不会生效。`, a.state === 'gone' ? [] : [['查看并安装 Hook', 'hooks', {root: a.root}]]];
+      case 'hooks': return [(a.project ? `会话目录 ${a.root} 的 ` : '') + `Hook ${HOOKS[a.state] || '异常'}，收不到会话事件，监控不会生效。`, a.state === 'gone' ? [] : [['查看并安装 Hook', 'hooks', {root: a.root, ...(a.project ? {project: a.project} : {})}]]];
       case 'continue': return [DUE[a.why] || '额度恢复了，可以继续这个会话。', [proceed, ...(a.why === 'open' ? [['以后改为在副本中自动继续', 'fork']] : []), ...(a.why === 'external' ? [['没有外部作业，或都已登记', 'external']] : [])]];
       case 'usage-incomplete': return ['额度报告缺少对应窗口或重置时间，暂不续跑。稍后会再次核对。', [['读取额度', 'usage'], go]];
       case 'usage-budget': return ['额度读取次数已用完，尚未确认恢复。可以手动读取一次。', [['读取额度', 'usage'], go]];
@@ -282,7 +283,7 @@
       case 'codex-login': return [c.ok ? '已登录' : '', c.ok ? '' : '请在终端运行 codex login'];
       case 'list': return [c.ok ? `正在运行 ${c.count} 个会话` : '', c.ok ? '' : 'Claude Code 没有返回会话列表，自动续跑会等待'];
       case 'usage': return [c.at ? `上次读取 ${clock(c.at, now)}` : '还没读过', c.code ? problem(c.code) : ''];
-      case 'isolation': return [c.ok ? '审阅时只能读审阅包' : '', c.ok ? '' : '这个版本的 Codex 做不到只读审阅包，默认不送审'];
+      case 'isolation': return [c.ok ? '审阅时只能读审阅包' : '', c.ok ? '' : '这台机器上的 Codex 做不到只读审阅包，默认不自动送审，仍可只准备审阅包'];
       case 'hooks': return [HOOKS[c.state] + (c.last ? `，最近事件 ${clock(c.last, now)}` : c.ok ? '，还没收到事件' : ''), c.ok ? '' : '点「查看并安装」处理'];
       case 'hook-errors': return [c.ok ? '24 小时内没有错误' : `24 小时内有 ${c.count} 次错误`, c.ok ? '' : `最近一次：${c.last?.error || ''}`];
       default: return ['', ''];

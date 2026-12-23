@@ -2,7 +2,7 @@
   "name": "session-watch",
   "displayName": "Resume Then Review: Setup",
   "description": "额度恢复后继续 Claude Code 会话，完成后交给 Codex 只读审阅。管理多个项目、会话和目标。非官方工具。",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "publisher": "session-watch-local",
   "private": true,
   "engines": { "vscode": "^1.95.0" },

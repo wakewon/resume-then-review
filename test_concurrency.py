@@ -1,5 +1,8 @@
 """Simultaneous window/terminal dispatches with separate SQLite connections and fake clients."""
+import json
 import os
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from unittest import mock
@@ -102,6 +105,18 @@ class ConcurrentDispatch(Clients):
         self.assertEqual([x["session"] for x in run.overview(self.store)["ready"]], [other])
         self.assertEqual(run.dispatch(self.store, other, "resume", automatic=True)["status"], "recovered")
         self.assertEqual((self.d(A)["resumes"], self.d(B)["resumes"]), (1, 1))
+
+    def test_separate_processes_start_one_client(self):
+        """VS Code windows and terminals are processes of their own, with only the database file between them."""
+        self.limited()
+        self.reading()
+        self.claude(steps=[{"sleep": 1}, OK])
+        argv = [sys.executable, "-B", "-X", "utf8", str(self.entry), "--home", str(self.store.home), "dispatch", A, "--action", "resume"]
+        many = [subprocess.Popen(argv, stdout=subprocess.PIPE, encoding="utf-8", cwd=self.root, creationflags=run.HIDDEN) for _ in range(6)]
+        answers = [json.loads(p.communicate(timeout=90)[0])["code"] for p in many]
+        self.assertEqual(answers.count("done"), 1, answers)
+        self.assertEqual(sum("--resume" in c["argv"] for c in self.calls()), 1)
+        self.assertEqual((self.d()["resumes"], self.d()["lease"], self.record("resume")[0]), (1, None, "recovered"))
 
     def test_native_progress_at_final_check_prevents_a_later_resume(self):
         self.limited()

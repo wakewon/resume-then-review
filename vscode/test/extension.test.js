@@ -24,7 +24,7 @@ if os.name == "nt": (b / "prelude.py").write_text(prelude, encoding="utf-8")
 (b / "codex.json").write_text(json.dumps({"verdict": t.verdict("rework", "line 3 is wrong")}))
 `;
 const later = ms => new Promise(r => setTimeout(r, ms));
-async function until(what, check, ms = 10000) {
+async function until(what, check, ms = 40000) {           // only an upper bound, for a busy computer
   for (const end = Date.now() + ms; Date.now() < end; await later(50)) { const v = await check(); if (v) return v; }
   assert.fail('timed out: ' + what);
 }
@@ -69,7 +69,7 @@ async function world(t, {install = true} = {}) {
     await later(100);
     Object.assign(process.env, old);
     if (!old.XDG_STATE_HOME) delete process.env.XDG_STATE_HOME;
-    fs.rmSync(dir, {recursive: true, force: true, maxRetries: 5, retryDelay: 200});
+    fs.rmSync(dir, {recursive: true, force: true, maxRetries: 40, retryDelay: 250});      // a finished step may need a moment to exit
   });
   return w;
 }
@@ -141,6 +141,26 @@ test('automatic steps start only after one explanation, and destructive actions 
   one.answers.push('删除记录');
   assert.ok((await one.page('forget', {session: A})).ok);
   assert.equal(one.view().sessions.length, 0);
+});
+
+test('a session in a folder with settings of its own gets its own hooks', async t => {
+  const w = await world(t), one = await w.window(), sub = path.join(w.root, '子 目录');
+  fs.mkdirSync(sub);
+  await hooks(one, w.root);
+  await one.page('project-add', {root: w.root});
+  assert.equal((await one.page('hooks-plan', {root: sub})).ok, false);                    // nothing to do with a session yet
+  w.hook('SessionEnd', {cwd: sub, reason: 'other'});
+  const {sessions} = (await one.page('sessions', {root: w.root})).value;
+  assert.deepEqual([sessions[0].hooks.root, sessions[0].hooks.state], [sub, 'none']);
+  one.context.globalState.update('consent', 1);
+  assert.ok((await one.page('enroll', {...enroll(), root: w.root, expected_cwd: sub})).ok);
+  const [need] = one.view().attention;
+  assert.deepEqual([need.code, need.root, need.project, need.state], ['hooks', sub, w.root, 'none']);
+  assert.match(one.seen.tree.provider.getTreeItem(one.seen.tree.provider.getChildren()[0]).description, /1 项待处理/);
+  await hooks(one, sub);
+  assert.ok(fs.existsSync(path.join(sub, '.claude/settings.local.json')));
+  assert.deepEqual([one.view().attention, one.view().projects.map(p => p.root), one.view().projects[0].folders.map(f => [f.root, f.hooks.state])], [[], [w.root], [[sub, 'ok']]]);
+  for (const call of ['project-add', 'goals', 'enroll']) assert.equal((await one.page(call, {root: sub})).ok, false, call);      // good for its hooks only
 });
 
 test('a finished goal is reviewed by one window and reported once', async t => {

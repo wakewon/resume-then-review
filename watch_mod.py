@@ -72,7 +72,7 @@ def receive(store, method, session, token):
     import watch_run as run, watch_setup as setup
     v, d = store.get(s)
     if not d.get("incident") or not store.meta("mod"): return {}
-    if setup.hooks_state(core.working_dir(d), store.home)["state"] != "ok": return {}
+    if setup.session_hooks(d, store.home)["state"] != "ok": return {}
     live = run.agents()
     store.reap(live)
     q = core.Claim(token, s, None, "resume", "mod", v, d["incident"]["id"], d)

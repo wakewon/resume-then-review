@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Test the packaged extension in a real VS Code window with its own profile, state and stand-ins for Claude Code and Codex.
 Nothing of the user's VS Code, Claude Code or Codex set-up is read or changed. Standard library only."""
-import json, os, pathlib, shutil, subprocess, sys, tempfile, zipfile
+import contextlib, json, os, pathlib, shutil, sqlite3, subprocess, sys, tempfile, time, zipfile
 
 P = pathlib.Path
 HERE = P(__file__).resolve().parent
@@ -11,6 +11,20 @@ sys.dont_write_bytecode = True
 import build_vsix, test_run
 
 MAC = P("/Applications/Visual Studio Code.app/Contents")
+
+
+def left_alone(home):
+    """The window is closed. Its running step has to come to its regular end without it."""
+    def look():
+        with contextlib.closing(sqlite3.connect(home / "watch.db", timeout=10)) as c:
+            return c.execute("select status, json_extract(body,'$.reason') from actions where action='resume'").fetchone()
+    before, end = look(), time.monotonic() + 60
+    while (now := look())[0] == "dispatching" and time.monotonic() < end: time.sleep(.5)
+    if before[0] != "dispatching" or now[0] != "recovered":
+        print(f"the step did not outlive its window: {before} -> {now}")
+        return 1
+    print("window test passed: a running step finished after its window had closed")
+    return 0
 
 
 def main():
@@ -28,7 +42,7 @@ def main():
         (profile / "User/settings.json").write_text(json.dumps({"sessionWatch.prefix": str(base / "local"), "security.workspace.trust.enabled": False,
             "telemetry.telemetryLevel": "off", "update.mode": "none", "extensions.autoUpdate": False, "extensions.autoCheckUpdates": False, "workbench.startupEditor": "none"}))
         env = {k: v for k, v in os.environ.items() if not k.startswith(("VSCODE_", "ELECTRON_"))}
-        env |= {"PATH": str(clients) + os.pathsep + (env["PATH"] if os.name == "nt" else "/usr/bin:/bin"), "XDG_STATE_HOME": str(base / "state")}
+        env |= {"RTR_CLIENTS": str(clients), "PATH": str(clients) + os.pathsep + (env["PATH"] if os.name == "nt" else "/usr/bin:/bin"), "XDG_STATE_HOME": str(base / "state")}
         own = [f"--user-data-dir={profile}", f"--extensions-dir={packages}"]
 
         vsix = base / "package.vsix"
@@ -60,7 +74,8 @@ exports.activate = async context => {
         lines = p.stdout.splitlines()                 # VS Code itself is talkative
         passed = [x for x in lines if x.startswith("window test passed")]
         print("\n".join(passed or lines[-60:]))
-        return p.returncode or int(not passed)
+        if p.returncode or not passed: return p.returncode or 1
+        return left_alone(base / "state/session-watch")
     finally: shutil.rmtree(base, ignore_errors=True)
 
 

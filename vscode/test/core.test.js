@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const {execFileSync} = require('node:child_process');
 const core = require('../core');
 const gateway = core.settings({...core.defaults, base: 'https://example.invalid/v1/'});
 
@@ -92,6 +93,33 @@ test('findings are handed back as claims to check, never longer than a prompt sh
 test('a missing or broken command line part gives a clear message', async () => {
   await assert.rejects(core.call({python: '/nonexistent/python', tool: 'x', home: '/tmp'}, 'overview'), {code: 'no-python'});
   await assert.rejects(core.call({python: process.execPath, tool: 'x', home: '/tmp'}, 'overview'), {code: 'no-answer'});
+});
+
+test('programs are only looked up in full paths, never in the current folder', () => {
+  const old = process.env.PATH, [a, b] = process.platform === 'win32' ? ['C:\\Tools', 'C:\\Program Files\\X'] : ['/tools', '/opt/x y'];
+  process.env.PATH = ['', '.', 'relative', a, `"${b}"`].join(path.delimiter);
+  try { assert.deepEqual(core.onPath('python.exe'), [path.join(a, 'python.exe'), path.join(b, 'python.exe')]); }
+  finally { process.env.PATH = old; }
+});
+
+// Windows ends children that are not detached together with the extension host, while the client they started goes on unattended.
+test('a step outlives the extension host that started it', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rtr-')), step = path.join(dir, 'step.py'), note = path.join(dir, 'pid');
+  await fs.writeFile(step, 'import os, sys, time\nnote = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pid")\n'
+    + 'with open(note + ".tmp", "w") as f: f.write(str(os.getpid()) + " " + " ".join(sys.argv[3:]))\nos.replace(note + ".tmp", note)\ntime.sleep(30)\n');
+  const host = `require(${JSON.stringify(path.join(__dirname, '../core'))}).dispatch({python: process.argv[1], tool: process.argv[2], home: 'h'}, {session: 's', action: 'review', goal: 'g'}, undefined, () => {});
+    setInterval(() => { if (require('fs').existsSync(process.argv[3])) process.exit(); }, 50);`;
+  execFileSync(process.execPath, ['-e', host, await core.findPython(), step, note], {timeout: 30000});
+  const [pid, ...args] = (await fs.readFile(note, 'utf8')).split(' ');
+  let ours = false;                                      // the id of a process that has ended may already belong to another program
+  t.after(async () => {
+    if (ours) process.kill(Number(pid), 'SIGKILL');
+    await fs.rm(dir, {recursive: true, force: true, maxRetries: 20, retryDelay: 100});
+  });
+  await new Promise(r => setTimeout(r, 800));
+  assert.doesNotThrow(() => process.kill(Number(pid), 0));
+  ours = true;
+  assert.deepEqual(args, ['dispatch', 's', '--action', 'review', '--goal', 'g']);
 });
 
 test('installer accepts a diagnostic line and rejects incomplete output', () => {
