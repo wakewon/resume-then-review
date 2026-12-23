@@ -29,13 +29,26 @@ def env_for_client(extra=None):
     return {k: v for k, v in os.environ.items() if k in KEEP or not k.startswith(DROP)} | (extra or {})
 
 
+HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def windows_executable(name, directories, fallbacks):
+    # Do not use the implicit current-directory or PATHEXT lookup on Windows.
+    paths = (P(item.strip('"')) for item in directories if item)
+    choices = [p / (name + ".exe") for p in paths if p.is_absolute()]
+    choices.extend(P(item + ".exe").expanduser() for item in fallbacks if item.startswith("~/"))
+    return next((str(p) for p in choices if p.is_file()), None)
+
+
 def locate(name):
+    if os.name == "nt":
+        found = windows_executable(name, os.get_exec_path(), PLACES[name])
+        if not found: raise Problem("no-" + name, "use a native .exe installation")
+        return found
     found = shutil.which(name)
     if not found:
         found = next((str(p) for p in (P(x).expanduser() for x in PLACES[name]) if p.is_file() and os.access(p, os.X_OK)), None)
     if not found: raise Problem("no-" + name, f"the {name} command was not found")
-    # .cmd wrappers go through shell parsing even with shell=False.
-    if os.name == "nt" and P(found).suffix.lower() != ".exe": raise Problem("no-" + name, "use a native .exe installation")
     return found
 
 
@@ -44,7 +57,7 @@ def capture(argv, timeout=20, text=None, cwd=None):
     feed = {"input": text} if text is not None else {"stdin": subprocess.DEVNULL}
     try:
         return subprocess.run(argv, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout,
-                              cwd=cwd, env=env_for_client(), **feed)
+                              cwd=cwd, env=env_for_client(), creationflags=HIDDEN, **feed)
     except subprocess.TimeoutExpired: raise Problem("client-timeout", f"{P(argv[0]).name} did not answer in time") from None
     except OSError: raise Problem("client-start", f"{P(argv[0]).name} could not be started") from None
 
@@ -65,7 +78,7 @@ def signed_in(name):
 def agents(ignore_pid=None):
     """Live sessions by id from `claude agents`, the documented way to read session state from outside; None if unavailable."""
     try:
-        p = capture([locate("claude"), "agents", "--json", "--all"], cwd=P.home())
+        p = capture([locate("claude"), "agents", "--json", "--all"], cwd=P.home(), timeout=4 if ignore_pid else 20)
         rows = json.loads(p.stdout) if p.returncode == 0 else None
     except (Problem, ValueError): return None
     if not isinstance(rows, list): return None
@@ -93,11 +106,23 @@ USAGE_LINE = re.compile(r"^Current (session|week)(?: \(([^)\n]{1,40})\))?:\s*(\d
 def parse_usage(text, now):
     windows = {}
     for what, scope, used, rest in USAGE_LINE.findall(text if isinstance(text, str) else ""):
-        scope = scope.lower()
+        scope = scope.lower().strip().removesuffix(" only")
         name = "five_hour" if what == "session" else "seven_day" if scope in ("", "all models") else "model:" + re.sub(r"[^a-z0-9.]+", "-", scope)
         reset = re.search(r"\bresets\s+([^·\n]+)", rest)
         windows[name] = {"used": int(used), "resets_at": core.parse_reset(reset[1], now) if reset else None}
     return windows
+
+
+def weekly_only(text, windows):
+    """Verified Ultra accounts can lose the temporary five-hour bar."""
+    if "seven_day" not in windows or "five_hour" in windows or re.search(r"^\s*Current session\b", text, re.I | re.M):
+        return False
+    try:
+        auth = capture([locate("claude"), "auth", "status", "--json"])
+        status = json.loads(auth.stdout)
+        return (auth.returncode == 0 and isinstance(status, dict) and status.get("loggedIn") is True
+                and str(status.get("subscriptionType")).lower() == "ultra")
+    except (Problem, ValueError): return False
 
 
 def read_usage(store):
@@ -108,22 +133,30 @@ def read_usage(store):
                      "--strict-mcp-config", "--settings", '{"disableAllHooks":true,"remoteControlAtStartup":false}'], 60, "/usage", probe)
         try: r = json.loads(p.stdout)
         except ValueError: raise Problem("usage-failed", "no usage report") from None
-        if not isinstance(r, dict) or r.get("is_error") is not False: raise Problem("usage-failed", "no usage report")
+        if p.returncode or not isinstance(r, dict) or r.get("is_error") is not False: raise Problem("usage-failed", "no usage report")
         if r.get("num_turns"): raise Problem("usage-model-call", "this client version answers /usage with a model call")
+        if re.search(r"showing last[- ]known usage", str(r.get("result")), re.I):
+            raise Problem("usage-failed", "usage report only contains cached readings")
         windows = parse_usage(r.get("result"), store.clock())
         if not windows: raise Problem("usage-format", "the usage report has no plan windows")
     except Problem as ex:
         store.usage_failed(ex.code)
         return None
-    store.usage_reading(windows)
+    store.usage_reading(windows, weekly_only=weekly_only(r["result"], windows))
     return windows
+
+
+def readings_left(usage, limits, t):
+    return limits["usage_per_day"] - sum(x > t - 86400 for x in usage.get("log", ()))
 
 
 def usage_due(usage, limits, sessions, t):
     """Why a new reading is worth it now, or None. Readings follow events: a stop, a passed reset, or work near a limit."""
     failures, at = usage.get("failures", 0), usage.get("at") or 0
     if usage.get("error") in ("usage-model-call", "usage-format") and t < usage["tried"] + 86400: return None
-    if sum(x > t - 86400 for x in usage.get("log", ())) >= limits["usage_per_day"]: return None
+    left = readings_left(usage, limits, t)
+    if left <= 0: return None
+    reserve = min(10, (limits["usage_per_day"] + 5) // 6)
     if not failures:
         for d in sessions:
             i = d.get("incident")
@@ -140,13 +173,17 @@ def usage_due(usage, limits, sessions, t):
         inc = d["incident"]
         if inc and not (core.attempted(inc) or inc["auto_blocked"]):
             reset = inc["reset_at"] or inc["reset_observed"]
+            # Never infer 0% from a missing row. Space repeated inconclusive
+            # reads out across the day and preserve the first post-reset probe.
+            if inc.get("unverified") and (not reset or inc["checked_at"] >= reset + GRACE):
+                if t < inc["checked_at"] + max(1800, 86400 // max(1, left)): continue
             if reset is None and not inc["confirmed"] and not inc.get("checked"):
                 cp = inc.get("checkpoint")
                 if cp and (t < cp.get("retry_at", 0) or t > inc["seen"] + 900): continue
                 return "limited"
             if reset and t >= reset + GRACE and (not inc["confirmed"] or (inc.get("checkpoint") and usage.get("error"))):
                 return "reset"
-        elif d["wrapup"] and not inc:
+        elif d["wrapup"] and not inc and left > reserve:
             if d["phase"] == "idle" and at < d["last"] and t - at >= 600: return "stopped"
             if d["phase"] == "active" and t - d["last"] < 7200 and t - at >= (1800 if used < 50 else 900 if used < 75 else 360): return "working"
     return None
@@ -169,8 +206,15 @@ def end_process(proc):
     """Stop only the client this process started, together with what that client started."""
     def send(sig):
         with contextlib.suppress(ProcessLookupError, PermissionError):
-            if os.name == "nt": proc.kill() if sig != signal.SIGTERM else proc.terminate()
-            else: os.killpg(proc.pid, sig)
+            if os.name != "nt":
+                os.killpg(proc.pid, sig)
+                return
+            if sig == signal.SIGTERM:
+                taskkill = P(os.environ.get("SystemRoot", "C:/Windows")) / "System32/taskkill.exe"
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    subprocess.run([str(taskkill), "/PID", str(proc.pid), "/T", "/F"], timeout=8,
+                                   capture_output=True, stdin=subprocess.DEVNULL, creationflags=HIDDEN)
+            if proc.poll() is None: proc.kill()
     if proc.poll() is None:
         send(signal.SIGTERM)
         try: proc.wait(10)
@@ -185,7 +229,7 @@ def stream(argv, cwd, text, on_event, seconds, stopping=None, extra=None, starte
     lines = queue.Queue(maxsize=64)
     with open(stderr or os.devnull, "wb") as err:
         proc = subprocess.Popen(argv, cwd=cwd, env=env_for_client(extra), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=err, start_new_session=os.name != "nt")
+                                stderr=err, start_new_session=os.name != "nt", creationflags=HIDDEN)
     def feed():
         with contextlib.suppress(OSError):
             proc.stdin.write(text.encode("utf-8"))
@@ -226,7 +270,8 @@ def stream(argv, cwd, text, on_event, seconds, stopping=None, extra=None, starte
             if now > end: return None, "time"
             if stopping and now >= check:
                 check = now + 1
-                if stopping(): return None, "stopped"
+                reason = stopping()
+                if reason: return None, reason if isinstance(reason, str) else "stopped"
         try: return proc.wait(15), None
         except subprocess.TimeoutExpired: return None, "time"
     finally:
@@ -301,7 +346,7 @@ def run_claude(store, s, token, argv, cwd, text, seconds, stopping=None, stderr=
     wait = max(0, int(store.limits()["wait_hours"] * 3600_000))
     extra = {"WATCH_OWNER": token, "CLAUDE_CODE_RETRY_WATCHDOG": "1", "CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS": "1800000",
              "CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS": str(max(1, wait)), "CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS": "1800000"}
-    code, ended = stream(argv, cwd, text, on_event, seconds, lambda: seen["paid"] or bool(stopping and stopping()), extra, lambda pid: store.lease_pid(s, token, pid), stderr)
+    code, ended = stream(argv, cwd, text, on_event, seconds, lambda: seen["paid"] or (stopping and stopping()), extra, lambda pid: store.lease_pid(s, token, pid), stderr)
     r = seen["result"] or {}
     facts = {"turns": r.get("num_turns"), "exit": code}
     denied = sorted({str(x.get("tool_name"))[:60] for x in r.get("permission_denials") or () if isinstance(x, dict)})
@@ -333,19 +378,28 @@ def need_claude():
     if client_version("claude") < MIN_CLAUDE: raise Problem("old-claude", "Claude Code 2.1.335 or later is needed")
 
 
-def stop_resume(store, q):
-    """During an opted-in idle resume, leave the user's client alone and stop our own on conflict."""
-    next_list = 0
+def stop_resume(store, q, worker=None):
+    """Stop only the owned worker. A failed list is unknown, not a changed client."""
+    next_list, failures = 0, 0
+    worker = worker or q.session
     def check():
-        nonlocal next_list
-        if store.stopping(q.id): return True
-        if q.how != "idle": return False
-        _, d = store.get(q.session)
-        if d["conflict"] or d["lease"] != q.id or not d["enabled"]: return True
+        nonlocal next_list, failures
+        if store.stopping(q.id): return "stopped"
+        _, d = store.get(worker)
+        if d["conflict"] or d["lease"] != q.id: return "conflict"
+        if not d["enabled"]: return "disabled"
         if time.monotonic() < next_list: return False
         next_list = time.monotonic() + 5
         live = agents(ignore_pid=d["pids"][-1])
-        return store.idle_client(d, (live or {}).get(q.session)) != q.context["agent"]["idle"]["client"]
+        if live is None:
+            failures += 1
+            return "no-list" if failures >= 3 else False
+        failures = 0
+        other = live.get(worker)
+        if q.how != "idle": return "conflict" if other else False
+        if not other: return "client-closed"
+        if store.idle_client(d, other) != q.context["agent"]["idle"]["client"]: return "conflict"
+        return False
     return check
 
 
@@ -363,7 +417,7 @@ def resume(store, s, live=True, *, automatic=False):
     if s in (listing or {}) and store.get(s)[1]["when_open"] == "idle":
         import watch_setup
         if watch_setup.hooks_state(store.get(s)[1]["root"], store.home)["state"] != "ok":
-            return gate("open")
+            raise Problem("hooks-required", "update the project hooks before continuing an idle session")
     need_claude()
     if not signed_in("claude"): return gate("login", client="claude")
     cli = locate("claude")
@@ -383,17 +437,20 @@ def resume(store, s, live=True, *, automatic=False):
     status, success, facts = None, False, {"reason": "interrupted"}
     try:
         core.private(folder)
-        success, facts = run_claude(store, worker, q.id, [cli, *claude_args(d, True), "--resume", s, *copy], d["root"],
-                                    resume_prompt(d, q.context["incident"]), RUN_SECONDS, stop_resume(store, q), folder / "stderr.txt")
-        if q.how == "idle" and store.get(worker)[1]["conflict"]:
-            success, facts = False, facts | {"reason": "stopped"}
+        success, facts = run_claude(store, worker, q.id, [cli, *claude_args(d, True), "--resume", s, *copy], core.working_dir(d),
+                                    resume_prompt(d, q.context["incident"]), RUN_SECONDS, stop_resume(store, q, worker), folder / "stderr.txt")
+        current = store.get(worker)[1]
+        if current["conflict"] or not current["enabled"]:
+            success, facts = False, facts | {"reason": "conflict" if current["conflict"] else "disabled"}
     except OSError:
         store.undo(q, worker)
         status, facts = "failed", {"reason": "client-start"}
     finally:
         if status is None:         # the client has ended by now, whatever went wrong on our side
-            store.release(worker, q.id, success=success, partial=facts.get("reason") == "max-turns")
-            status = "recovered" if success else "stopped" if facts.get("reason") == "stopped" else "partial" if facts.get("turns") or facts.get("reason") == "paid" else "failed"
+            released = store.release(worker, q.id, success=success, partial=facts.get("reason") == "max-turns", denied=bool(facts.get("denied")))
+            if released.get("conflict"): success, facts = False, facts | {"reason": "conflict"}
+            stopped = facts.get("reason") in ("stopped", "disabled", "conflict", "no-list", "client-closed")
+            status = "recovered" if success else "stopped" if stopped else "partial" if facts.get("turns") or facts.get("reason") == "paid" else "failed"
         store.finish(q, status, facts)
         tidy(folder)
     return {"code": "done", "status": status} | facts
@@ -417,17 +474,20 @@ def run_owned(store, s, new, prompt, allow_existing=False, headless=False):
     listing = agents()
     if listing is None: raise Problem("no-list", "Claude Code did not report its running sessions")
     if s in listing: raise Problem("open", "the session is open elsewhere")
+    if "cwd" not in d:
+        store.reap(listing)
+        _, d = store.get(s)
     cli = locate("claude")
-    token = store.lease(s, headless=headless)
+    token = store.lease(s, headless=headless, interactive_new=new and not headless)
     argv = [cli, *claude_args(d, headless), "--session-id" if new else "--resume", s]
     if headless:
         success = False
-        try: success, facts = run_claude(store, s, token, argv, d["root"], prompt, RUN_SECONDS)
+        try: success, facts = run_claude(store, s, token, argv, core.working_dir(d), prompt, RUN_SECONDS)
         finally: store.release(s, token, success=success)
         return 0 if success else 1
     code = None
     try:
-        proc = subprocess.Popen(argv + (["--", prompt] if prompt else []), cwd=d["root"], env=env_for_client({"WATCH_OWNER": token}))
+        proc = subprocess.Popen(argv + (["--", prompt] if prompt else []), cwd=core.working_dir(d), env=env_for_client({"WATCH_OWNER": token}))
         try:
             store.lease_pid(s, token, proc.pid)
             while code is None:
@@ -462,7 +522,7 @@ def prepare_packet(store, q):
     """Freeze the agreed files and the final reply into a private folder. Only this folder is shown to the reviewer."""
     g = q.context["goals"][q.goal]
     k, spec = g["candidate"], g["spec"]
-    files = core.collect(q.context["root"], spec)
+    files = core.collect(core.working_dir(q.context), spec)
     if core.fingerprint(files) != k["hashes"]: raise Problem("changed", "evidence changed after the completion line")
     if not g["allow_flagged"]:
         for name, data in [("goal", j(spec).encode()), ("final reply", k["response"].encode()), *files.items()]:
@@ -648,7 +708,7 @@ def review(store, s, goal=None, live=True, judge=None, *, automatic=False):
             packet, payload = prepare_packet(store, q)
             facts = {"packet": str(packet)} | facts
             if judge or g["judge"]: prejudge(store, payload, judge)
-            if core.fingerprint(core.collect(q.context["root"], g["spec"])) != q.context["goals"][goal]["candidate"]["hashes"]:
+            if core.fingerprint(core.collect(core.working_dir(q.context), g["spec"])) != q.context["goals"][goal]["candidate"]["hashes"]:
                 raise Problem("changed", "evidence changed during preparation")
             if not store.begin(q, agents()):
                 shutil.rmtree(packet, ignore_errors=True)
@@ -663,7 +723,7 @@ def review(store, s, goal=None, live=True, judge=None, *, automatic=False):
             again = 300 if ex.code in ("judge-failed", "client-start", "client-timeout", "codex-queue", "verdict") else None
         except OSError as ex: status, facts = "failed", {"reason": "client-start", "error": type(ex).__name__}
     finally:
-        if status and store.finish(q, status, facts, verdict, again) == "hold" and verdict == "complete":
+        if status and store.finish(q, status, facts, verdict, again) == "hold" and verdict:
             status, facts = "hold", {"reason": "changed"}
     return {"code": "done", "status": status} | facts
 
@@ -676,11 +736,14 @@ def codex_link(packet=None, thread=None):
 
 # ---------------------------------------------------------------- one look at everything
 
-def attention(d, view, t, readable=True):
+def attention(d, view, t, readable=True, exhausted=False):
     """Points that wait for the user, most useful first. The user interface words them."""
     out, inc, goals = [], d["incident"], view["goals"]
     def add(code, **k): out.append({"code": code, "session": view["session"]} | k)
     if not d["enabled"]: return out
+    if d.get("cwd_unverified"):
+        add("session-folder")
+        return out
     if inc and goals and not d["lease"] and not core.attempted(inc):
         why, reset = view["resume"]["code"], inc["reset_at"] or inc["reset_observed"]
         if inc.get("needs_input"): add("checkpoint-input")
@@ -690,26 +753,37 @@ def attention(d, view, t, readable=True):
             add("checkpoint-hold")
         elif inc["auto_blocked"]: add("native-stopped")
         elif inc["cause"] == "reported" and not reset: add("reported-limit")
+        elif reset and t >= reset + GRACE and not inc["confirmed"] and exhausted: add("usage-budget", key="budget:" + inc["id"])
+        elif inc.get("unverified") and (not reset or inc["checked_at"] >= reset + GRACE):
+            add("usage-incomplete", key="incomplete:" + inc["id"])
         elif not reset and why == "no-reset" and t - inc["seen"] > 900: add("reset-unknown")
         elif reset and t >= reset + GRACE and not inc["confirmed"] and not readable: add("usage-unknown")
         elif reset and t >= reset + (core.NATIVE_FIRST if view["presence"] in ("idle", "busy") else GRACE) and inc["confirmed"] and why not in (
                 "ready", "native", "native-first", "idle-check", "grace", "cooldown", "running", "spacing", "used-up", "unconfirmed"):
             add("continue", why=why, since=reset, key=inc["id"])
-    for b in d["blocked"].values(): add("blocked", goal=b["goal"], step=b["action"], why=b["code"], client=b.get("client"), at=b["at"])
+    for b in d["blocked"].values():
+        key = f"blocked:{view['session']}:{b['action']}:{b['goal']}:{b.get('since', b['at'])}"
+        add("blocked", goal=b["goal"], step=b["action"], why=b["code"], client=b.get("client"), at=b["at"], key=key)
     if view["needs"]: add("waiting", needs=view["needs"])
     if view["presence"] == "busy" and not d["heard"] and t - d["created"] > 600: add("silent")
     if d["conflict"]: add("conflict")
     run = next((r for r in view["runs"] if r["action"] == "resume"), None)
-    if (run and not view["needs"] and run["status"] not in ("claimed", "dispatching") and not inc and not d["lease"] and d["phase"] in ("idle", "closed", "error")
+    if (run and run["status"] in ("stopped", "failed", "partial", "uncertain") and not run.get("stop")
+            and run.get("reason") != "disabled" and not view["needs"] and not inc and not d["lease"]
+            and d["last"] <= (run.get("ended") or run["ts"]) and not d.get("in_process")):
+        view["resume_problem"] = run.get("reason") or "interrupted"
+        add("resume-stopped", action=run["id"], why=view["resume_problem"])
+    elif (run and not view["needs"] and run["status"] not in ("claimed", "dispatching") and not inc and not d["lease"] and d["phase"] in ("idle", "closed", "error")
             and d["last"] <= (run.get("ended") or run["ts"]) + 5 and any(g["review"] != "none" and g["enabled"] and not g["finished"] and not g["completed"] for g in goals)):
         add("unfinished", action=run["id"])            # our run is over, nobody has come back to it, and a goal is still open
     for g in goals:
         label, code = g["id"], g["gate"]["code"]
         last = g["reviewed"] or {}
         if last.get("status") == "reviewed" and last.get("verdict") in ("rework", "wait") and code in ("same", "marker", "suspended", "attempts"): add("verdict", goal=label, verdict=last["verdict"], action=last["action"])
-        elif last.get("status") in ("handoff_ready", "queued_unverified") and code == "same": add("handoff", goal=label, action=last["action"], how=g["review"])
+        elif last.get("status") in ("handoff_ready", "queued_unverified") and code == "same": add("handoff", goal=label, action=last["action"], how=last.get("backend") or ("gui-queue" if last["status"] == "queued_unverified" else "gui"))
         elif last.get("status") in ("hold", "failed", "uncertain", "stopped") and code in ("claimed", "same", "attempts"): add("review-stopped", goal=label, action=last["action"])
-        elif code == "suspended" and d["phase"] in ("idle", "closed"): add("confirm", goal=label)
+        elif code == "suspended" and d["phase"] in ("idle", "closed", "error"):
+            add("evidence-changed" if (g["note"] or {}).get("code") == "changed" else "confirm", goal=label)
         elif code == "attempts": add("attempts", goal=label)
         if not g["monitor"]: continue
         if code == "external": add("external", goal=label)
@@ -718,7 +792,7 @@ def attention(d, view, t, readable=True):
     return out
 
 
-def overview(store, listing=None, me=None):
+def overview(store, listing=None, me=None, *, only=None):
     """A consistent picture of all tracked sessions for the user interface and `status`. Holds no prompt or reply text."""
     with store.tx(False) as c:
         t, limits = store.clock(), store._limits(c)
@@ -737,6 +811,7 @@ def overview(store, listing=None, me=None):
             resume_gate = store._check(c, s, row["version"], d, "resume", None, listing) or gate("ready")
             view = {k: d[k] for k in ("root", "title", "client", "mode", "when_open", "permissions", "model", "max_turns", "external", "announce", "wrapup", "enabled",
                                       "phase", "host", "heard", "created", "last", "conflict", "recovery", "waiting", "resumes", "parent", "child")}
+            view["cwd"] = core.working_dir(d)
             view["checkpoint_score"] = d.get("checkpoint_score", 0)
             cp = (d["incident"] or {}).get("checkpoint")
             if cp and cp.get("retry_at") and not d["incident"]["reset_at"]:
@@ -757,6 +832,7 @@ def overview(store, listing=None, me=None):
                     and d["enabled"] and any(not g["completed"] for g in core.active_goals(d, t).values())):
                 view["needs"] = "permission review"
             def start(action, label=None):
+                if only and only != s: return
                 late = (d["blocked"].get(f"{action}:{label or ''}") or {"at": 0})["at"] + core.TRY_AGAIN
                 if late > t: due.append(late)
                 else: ready.append({"session": s, "action": action, "goal": label})
@@ -767,17 +843,21 @@ def overview(store, listing=None, me=None):
                 view["goals"].append({x: g[x] for x in ("review", "gui_thread", "idle", "require_close", "deadline", "enabled", "monitor", "judge", "completed", "finished", "note", "reviewed", "allow_background")}
                                      | {"id": label, "title": spec.get("title"), "goal": spec["goal"], "criteria": spec["criteria"], "review_files": spec["review_files"],
                                         "marker": core.marker(spec), "gate": why, "candidate": k and {"since": k["since"], "suspended": k["suspended"]}})
-                if g["monitor"] and why["code"] == "ready": start("review", label)
+                if (g["monitor"] or only == s) and why["code"] == "ready": start("review", label)
                 if g["monitor"] and why["until"]: due.append(why["until"])
             if d["incident"] and (d["incident"]["reset_at"] or 0) + GRACE > t: due.append(d["incident"]["reset_at"] + GRACE)
             if d["incident"] and d["incident"]["reset_at"] and view["presence"] != "closed":
                 due.append(d["incident"]["reset_at"] + core.NATIVE_FIRST)
-            if any(g["monitor"] and not g["completed"] for g in core.active_goals(d, t).values()):
+            if only == s or any(g["monitor"] and not g["completed"] for g in core.active_goals(d, t).values()):
                 if resume_gate["code"] == "ready": start("resume")
                 if resume_gate["until"]: due.append(resume_gate["until"])
-            todo += attention(d, view, t, store.readable(meta.get("usage") or {}))
+            usage = meta.get("usage") or {}
+            todo += attention(d, view, t, store.readable(usage), readings_left(usage, limits, t) <= 0)
             sessions.append(view)
         projects = [dict(r) for r in c.execute("select root,name,added from projects order by name")]
+        # Recover records hidden by older versions' "remove project" button.
+        for root in sorted({x["root"] for x in sessions} - {p["root"] for p in projects}):
+            projects.append({"root": root, "name": P(root).name, "added": None})
         day = [(x["action"], x["ts"]) for rows in actions.values() for x in rows if x["ts"] > t - 86400]
     usage = meta.get("usage") or {}
     return {"name": core.NAME, "version": core.VERSION, "now": t, "me": me, "sessions": sorted(sessions, key=lambda x: -x["last"]), "projects": projects,
@@ -793,12 +873,12 @@ def poll(store, me=None, label=None, *, only=None):
     t = store.clock()
     tracked = [d for d in sessions if d["enabled"] and (d["lease"] or core.active_goals(d, t))]
     listing = agents() if tracked else None
-    store.reap(listing)
+    store.reap(listing, poll=True)
     mine = True if only else store.runner(me, label)[0] if me else False
     tracked = [d for d in tracked if any(g["monitor"] for g in core.active_goals(d, t).values())] if not only else [store.get(only)[1]]
     due = usage_due(store.meta("usage") or {}, store.limits(), tracked, t)
     if mine and due: refresh_usage(store, tracked)
-    view = overview(store, listing, me)
+    view = overview(store, listing, me, only=only)
     view["mine"] = mine
     if not mine:
         if me and (view["ready"] or due):         # take over soon if the window that should do this is gone
@@ -845,10 +925,7 @@ def watch(store, only=None, live=False, interval=30, judge=None, tell=print):
                 state = {"resume": x["resume"]["text"]} | {g["id"]: g["gate"]["text"] for g in x["goals"]}
                 if told.get(x["session"]) != state: tell({"session": x["session"], "waiting": state})
                 told[x["session"]] = state
-            items = view["ready"]
-            if only: items = [{"session": only, "action": a, "goal": g} for x in view["sessions"] if x["session"] == only and view["mine"]
-                              for a, g, why in [("resume", None, x["resume"])] + [("review", g["id"], g["gate"]) for g in x["goals"]] if why["code"] == "ready"]
-            for item in items if live else ():
+            for item in view["ready"] if live else ():
                 key = (item["session"], item["action"], item["goal"])
                 if key in busy and busy[key].is_alive(): continue
                 busy[key] = threading.Thread(target=work, args=(item,))

@@ -7,7 +7,7 @@ import contextlib, errno, hashlib, json, os, pathlib, re, sqlite3, stat, time, u
 from collections import namedtuple
 
 NAME = "Resume Then Review"
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 SCHEMA = 2
 P = pathlib.Path
 
@@ -107,6 +107,17 @@ def client_root(path):
     return path
 
 
+def is_link(path):
+    """Includes Windows junctions and other reparse points, also on Python 3.10."""
+    try: info = path.lstat()
+    except FileNotFoundError: return False
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def working_dir(d):
+    return d.get("cwd") or d["root"]
+
+
 def alive(pid):
     """False only when the process is certainly gone."""
     if not isinstance(pid, int) or pid <= 0: return False
@@ -124,6 +135,43 @@ def alive(pid):
     except ProcessLookupError: return False
     except OSError: return True
     return True
+
+
+def process_start(pid):
+    """OS creation identity. Unavailable metadata must never evict a live owner."""
+    if not pid: return None
+    import subprocess
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            api = ctypes.WinDLL("kernel32", use_last_error=True)
+            api.OpenProcess.restype = wintypes.HANDLE
+            handle = api.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle: return None
+            times = [ctypes.c_ulonglong() for _ in range(4)]
+            try:
+                if api.GetProcessTimes(wintypes.HANDLE(handle), *(ctypes.byref(x) for x in times)):
+                    return str(times[0].value)
+            finally: api.CloseHandle(wintypes.HANDLE(handle))
+        elif P("/proc/sys/kernel/random/boot_id").is_file():
+            boot = P("/proc/sys/kernel/random/boot_id").read_text().strip()
+            return boot + ":" + P(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        else:
+            p = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "lstart="], capture_output=True, timeout=2,
+                               env={"LC_ALL": "C", "TZ": "UTC"})
+            return p.stdout.decode().strip() or None
+    except (OSError, IndexError, ValueError, subprocess.TimeoutExpired): return None
+    return None
+
+
+def same_process(pid, started):
+    return alive(pid) and (not started or process_start(pid) in (None, started))
+
+
+def owner_fields():
+    pid = os.getpid()
+    return {"pids": [pid], "starts": {str(pid): process_start(pid)}}
 
 
 def log_hook_error(home, ex, event=None):
@@ -185,7 +233,7 @@ def read_evidence(root, name, limit=MAX_FILE):
             cur = P(root)
             for part in parts:
                 cur = cur / part
-                if cur.is_symlink(): raise Problem("file-kind", "symlink evidence not permitted", file=name)
+                if is_link(cur): raise Problem("file-kind", "symlink evidence not permitted", file=name)
             if not cur.is_file(): raise FileNotFoundError(name)
             with cur.open("rb") as f: data = f.read(limit + 1)
     except (FileNotFoundError, NotADirectoryError): raise Problem("file-missing", "evidence file is missing", file=name) from None
@@ -227,7 +275,7 @@ def normalize_goal(spec):
 def load_goal(path):
     path = P(path)
     try:
-        if path.is_symlink() or not path.is_file(): raise Problem("goal-file", "goal file not found or not a plain file")
+        if is_link(path) or not path.is_file(): raise Problem("goal-file", "goal file not found or not a plain file")
         raw = path.read_bytes()
         if len(raw) > 200_000: raise Problem("goal-file", "goal file is too large")
         return normalize_goal(json.loads(raw))
@@ -334,16 +382,29 @@ DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 
 
+def has_zone_data():
+    import zoneinfo
+    try: zoneinfo.ZoneInfo("UTC")
+    except (zoneinfo.ZoneInfoNotFoundError, OSError): return False
+    return True
+
+
 def parse_reset(text, now):
     """Official display such as '3:45pm', 'Mon 12:00am' or 'Dec 25 at 1am (Asia/Tokyo)' as epoch seconds, or None."""
     import datetime as dt
     m = RESET_TEXT.match(text.strip())
     if not m or not (m["dow"] or m["mon"] or m["h"] or m["h24"]): return None
     zone = None
-    if m["tz"]:
+    if m["tz"] in ("UTC", "GMT"): zone = dt.timezone.utc
+    elif m["tz"]:
         import zoneinfo
         try: zone = zoneinfo.ZoneInfo(m["tz"])
-        except (zoneinfo.ZoneInfoNotFoundError, ValueError, OSError): return None
+        except zoneinfo.ZoneInfoNotFoundError:
+            # Native clients display local wall time. Only fall back when the
+            # entire IANA database is missing, never for a typo in a known DB.
+            if has_zone_data() or not re.fullmatch(r"(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific|Etc)/[\w+/-]+", m["tz"]):
+                return None
+        except (ValueError, OSError): return None
     hour, minute = 0, int(m["m"] or m["m24"] or 0)
     if m["h"]:
         if not 1 <= int(m["h"]) <= 12: return None
@@ -481,6 +542,7 @@ Claim = namedtuple("Claim", "id session goal action how version bucket context")
 GATES = {
     "tracking": "tracking usage stops only, no review",
     "ready": "ready", "untracked": "session is not enrolled", "disabled": "disabled", "clock": "clock moved backward",
+    "session-folder": "verify the session folder before continuing",
     "deadline": "deadline reached", "conflict": "another client used this session during a managed run; no action",
     "checkpoint": "checkpoint needs a matching AI verdict and timely official quota evidence",
     "external": "external jobs unknown", "jobs": "external jobs still running",
@@ -515,6 +577,13 @@ def suspend(g):
     if g["finished"]: return
     if g["candidate"]: g["candidate"]["suspended"] = True
     g.update(completed=False, allow_flagged=False)
+
+
+def apply_pending_review(g):
+    pending = g.pop("pending_review", None)
+    if pending and g["candidate"] and pending["key"] == evidence_key(g["candidate"]):
+        g["reviewed"] = pending
+        if pending["verdict"] == "complete": g.update(finished=pending["ts"], monitor=False)
 
 
 def new_goal(spec, t, review="cli", idle=600, hours=168, require_close=False, gui_thread=None, file=None,
@@ -746,15 +815,16 @@ class Store:
         return {"root": str(root)}
 
     def drop_project(self, root):
+        root = str(P(root).expanduser().resolve())
         with self.tx() as c:
             for row in c.execute("select body from sessions").fetchall():
                 d = json.loads(row["body"])
-                if d["root"] == root and (d["lease"] or active_goals(d, self.clock())):
-                    raise Problem("project-busy", "stop or remove this project's tracked sessions first")
+                if d["root"] == root:
+                    raise Problem("project-busy", "remove this project's session records first")
             c.execute("delete from projects where root=?", (str(root),))
         return {"root": str(root)}
 
-    def enroll(self, s, root, goals, rules=None, options=None, active=False, *, existing=None):
+    def enroll(self, s, root, goals, rules=None, options=None, active=False, *, existing=None, cwd=None, expected_cwd=None):
         """Track `goals` (specs) for a session; adding to a session that is already tracked keeps its state.
         `active`: the session is working right now, so its goals are announced next to the next tool result."""
         s, root = sid(s), P(root).expanduser().resolve()
@@ -766,7 +836,8 @@ class Store:
         with self.tx() as c:
             v, d = self._get(c, s)
             fresh = d is None
-            if existing is not None and not fresh: raise Problem("goal-exists", "session is already tracked", goal="limits")
+            if existing is not None and not fresh and (d["enabled"] or d["lease"] or d.get("in_process") or d["child"]):
+                raise Problem("goal-exists", "session is already tracked", goal="limits")
             if fresh: v, d = 0, new_session(root, t)
             elif d["root"] != str(root): raise Problem("other-project", "session is already tracked in another project folder", root=d["root"])
             for n, spec in enumerate(specs):
@@ -779,13 +850,26 @@ class Store:
             if options.get("title"): d["named"] = True
             d["enabled"] = True
             seen = c.execute("select * from seen where sid=?", (s,)).fetchone()
+            if fresh or existing is not None or "cwd" not in d:
+                from watch_setup import same_project
+                path = cwd or (seen and seen["cwd"]) or str(root)
+                if not same_project(str(path), root): raise Problem("other-project", "session belongs to a different project")
+                folder = P(path).resolve()
+                if not folder.is_dir(): raise Problem("no-folder", "session folder does not exist")
+                d["cwd"] = str(folder)
+                d.pop("cwd_unverified", None)
+            elif cwd and P(cwd).resolve() != P(d["cwd"]):
+                raise Problem("other-project", "session directory changed", root=d["cwd"])
+            if expected_cwd is not None and (not isinstance(expected_cwd, str) or P(expected_cwd).resolve() != P(d["cwd"])):
+                raise Problem("other-project", "session directory changed since selection")
             if fresh and seen:
                 d.update(title=d["title"] or seen["title"], client=seen["client"], heard=seen["last"], host="ended" if seen["event"] == "SessionEnd" else "open")
             if existing is not None:
                 last = existing["at"]
                 if not 0 < last <= t or (seen and seen["last"] > last):
                     raise Problem("changed", "session activity changed; check its latest status")
-                d.update(last=last, phase="active" if active else "idle", host="open" if existing["open"] else d["host"])
+                d.update(last=last, phase="active" if active else "idle", host="open" if existing["open"] else "ended",
+                         incident=None, blocked={}, signals={})
                 if existing["notice"]:
                     kind, reset, text = limit_message(existing["notice"], last)
                     if kind not in WINDOWS or not reset or reset <= t or active:
@@ -815,6 +899,7 @@ class Store:
             label, g = self.pick_goal(d, goal)
             if "review" in changes and (changes["review"] == "none" or g["review"] == "none"):
                 raise Problem("bad-rule", "add a separate goal for review")
+            if "review" in changes and changes["review"] != "gui-queue": changes.setdefault("gui_thread", None)
             fresh = new_goal(g["spec"], t, **{k: g[k] for k in ("review", "gui_thread", "idle", "require_close", "allow_background", "judge")}
                              | {"hours": 1} | changes)
             for key in changes: g["deadline" if key == "hours" else key] = fresh["deadline" if key == "hours" else key]
@@ -855,7 +940,18 @@ class Store:
             if goal is not None and goal not in d["goals"]: raise Problem("no-goal", "this session has no goal with that id")
             if not any(g["enabled"] for g in d["goals"].values()): d["enabled"] = False
             return {"goal": goal}
-        return self.update(s, "disabled", change)
+        with self.tx() as c:
+            v, d = self._get(c, sid(s))
+            if not d: raise Problem("untracked", "session is not enrolled")
+            t = self.clock()
+            detail = change(d, t)
+            for r in c.execute("select id,goal,body from actions where sid=? and status in ('claimed','dispatching')", (s,)).fetchall():
+                body = json.loads(r["body"])
+                if body.get("child"): continue  # the copy owns its own tracking switches
+                if not d["enabled"] or r["goal"] == goal: self._request_stop(c, r["id"], body)
+            self._save(c, s, v, d)
+            self._event(c, s, "disabled", t, detail)
+            return detail
 
     def forget(self, s):
         """Remove a session's records. Returns the ids of its review packets so the caller can delete them too."""
@@ -873,6 +969,7 @@ class Store:
     # ------------------------------------------------------------ goal library
 
     def goals(self, root=None):
+        if root: root = P(root).expanduser().resolve()
         with self.tx(False) as c:
             rows = c.execute("select root,id,ts,body from library" + (" where root=?" if root else "") + " order by ts desc", (str(root),) if root else ()).fetchall()
         return [{"root": r["root"], "ts": r["ts"], "spec": json.loads(r["body"])} for r in rows]
@@ -887,11 +984,31 @@ class Store:
         return spec
 
     def delete_goal(self, root, label):
+        root = P(root).expanduser().resolve()
         with self.tx() as c:
             if not c.execute("delete from library where root=? and id=?", (str(root), label)).rowcount: raise Problem("no-goal", "no saved goal with that id")
         return {"id": label}
 
     # ------------------------------------------------------------ hooks
+
+    @staticmethod
+    def _bind_legacy(c, s, d, cwd=None):
+        """Older versions persisted only the grouping folder. A hook can arrive before the first poll."""
+        if "cwd" in d or d["lease"] or d.get("in_process"): return False
+        from watch_setup import same_project
+        if not cwd:
+            seen = c.execute("select cwd from seen where sid=?", (s,)).fetchone()
+            if d.get("cwd_unverified") and not (seen and seen["cwd"]): return False
+            cwd = (seen and seen["cwd"]) or d["root"]
+        if not same_project(cwd, d["root"]):
+            if d.get("cwd_unverified"): return False
+            d["cwd_unverified"] = True
+        else:
+            d["cwd"] = str(P(cwd).resolve())
+            d.pop("cwd_unverified", None)
+        if d.get("cwd") != d["root"]:
+            for g in d["goals"].values(): suspend(g)
+        return True
 
     def hook(self, x, owner=None, client=None):
         """Record one official hook event. Returns text for Claude's context, or None."""
@@ -902,8 +1019,11 @@ class Store:
         turn, stops = self._evaluate(s, x) if e == "Stop" else (None, {})
         with self.tx() as c:
             t = self.clock()
-            if e != "PostToolBatch": self._heard(c, s, x, t, client)
             v, d = self._get(c, s)
+            # After a user takes over, late hooks from the terminated worker
+            # must not supersede the new prompt, Stop or evidence.
+            if owner and d and (owner != d["lease"] or d["conflict"]): return None
+            if e != "PostToolBatch": self._heard(c, s, x, t, client)
             tag = MOD_TAG.search(x["prompt"]) if e == "UserPromptSubmit" and isinstance(x.get("prompt"), str) else None
             # Last guard inside the original process, after the handoff. Only
             # our tagged continuation can be blocked, never a person's input.
@@ -923,6 +1043,7 @@ class Store:
             # Evidence reads run outside the write lock. A later prompt, failure or stop wins.
             if e == "Stop" and turn != d.get("turn", 0): return None
             before = j(d)
+            self._bind_legacy(c, s, d, x.get("cwd"))
             if e in ("UserPromptSubmit", "Interrupt", *TOOL_EVENTS) and d["incident"]:
                 cp = d["incident"].get("checkpoint")
                 if cp:
@@ -967,12 +1088,15 @@ class Store:
 
     def _evaluate(self, s, x):
         """Read evidence before taking the write lock: large files must not hold up other sessions' hooks."""
-        with self.tx(False) as c: _, d = self._get(c, s)
-        if d is None or not d["enabled"]: return None, {}
+        with self.tx(False) as c:
+            _, d = self._get(c, s)
+            if d is None or not d["enabled"]: return None, {}
+            self._bind_legacy(c, s, d, x.get("cwd"))
+        if d.get("cwd_unverified"): return d.get("turn", 0), {}
         text = x.get("last_assistant_message")
         text = text if isinstance(text, str) else ""
         found, broken = parse_markers(text)
-        return d.get("turn", 0), {label: self._evaluate_goal(label, g, d["root"], x, text, found, broken)
+        return d.get("turn", 0), {label: self._evaluate_goal(label, g, working_dir(d), x, text, found, broken)
                                    for label, g in active_goals(d, self.clock()).items() if g["review"] != "none"}
 
     @staticmethod
@@ -1040,6 +1164,7 @@ class Store:
             for g in d["goals"].values(): suspend(g)
             if e == "UserPromptSubmit" and not owned and not d.get("in_process"):
                 d["resumes"] = 0
+                d["blocked"].clear()
                 d.pop("mod_veto", None)
             if inc and e == "PostToolUse":
                 inc["progress"] = True
@@ -1050,7 +1175,8 @@ class Store:
             d["phase"] = "interrupted"
             if inc: inc["manual_attempt"] = True
         elif e == "StopFailure": detail |= self._stop_failure(c, d, x, t)
-        elif e == "Stop": detail |= self._stop(c, d, stops, t, x)
+        elif e == "Stop":
+            detail |= self._stop(c, d, stops, t, x, owner if owned else None)
         elif e == "SessionEnd":
             # /clear, /resume and closing the panel all end the session; a validated completion stays valid.
             d["host"] = "ended"
@@ -1081,6 +1207,10 @@ class Store:
         error = x.get("error") if isinstance(x.get("error"), str) else "unknown"
         inc = d["incident"]
         if error != "rate_limit":
+            if inc and not inc["progress"] and not inc["manual_attempt"]:
+                inc.update(native_seen=False, activity_seen=False, confirmed=None, failed_at=t)
+                d.update(phase="quota", recovery={"status": "native-failed", "at": t})
+                return {"error": error[:40], "retained": True}
             d.update(phase="error", incident=None)
             return {"error": error[:40]}
         d["phase"] = "quota"
@@ -1090,31 +1220,34 @@ class Store:
         kind, at, text = limit_message(x.get("last_assistant_message"), t)
         if text: inc["text"] = text
         if at: self._set_reset(inc, kind, at, "message")
+        elif kind and not inc["kind"]: inc["kind"] = kind
         for window, signal in d["signals"].items():
             if t - signal["seen"] <= 180 and signal["at"] >= t - 10: self._set_reset(inc, window, signal["at"], "stream")
         if d["lease"]: self._put(c, "cooldown", {"until": (inc["reset_at"] or t + 3600) + GRACE, "why": "limited-again", "at": t})
         self._stretch(d, t)
         return {"error": error, "kind": inc["kind"], "reset": inc["reset_at"]}
 
-    def _stop(self, c, d, stops, t, x):
+    def _stop(self, c, d, stops, t, x, owner=None):
         inc = d["incident"]
         text = x.get("last_assistant_message")
         text = text if isinstance(text, str) else ""
         decision = needs_decision(text)
         blocked = bool(decision or x.get("background_tasks") or x.get("session_crons"))
-        if inc and not attempted(inc):
+        reset = inc and (inc["reset_at"] or inc["reset_observed"])
+        if inc and not attempted(inc) and not (reset and t >= reset and text.strip()):
             # A trailing checkpoint must never clear an earlier StopFailure or erase a pending approval.
             if blocked or ASK.search(text): inc["needs_input"] = True
             return {"ignored": "stopped-at-limit", "needs_input": bool(inc.get("needs_input"))}
         if inc and inc["native_seen"]: d["recovery"] = {"status": "native-turn-ended", "at": t}
         d.update(incident=None, signals={}, phase="idle", waiting=None)
-        report = reported_limit(text)
+        accepted = [k for k, r in stops.items() if r["candidate"]]
+        report = not accepted and reported_limit(text)
         score = d.get("checkpoint_score", 0)
         enabled = score and any(g["monitor"] for g in active_goals(d, t).values())
         wrap = self._meta(c, "wrap")
         recent_warning = bool(wrap and d["wrap_notice"] == wrap["id"] and wrap["resets_at"] > t)
-        excerpt = checkpoint_excerpt(text, recent_warning) if enabled else None
-        if report or excerpt or suspected_checkpoint(text):
+        excerpt = checkpoint_excerpt(text, recent_warning) if enabled and not accepted else None
+        if not accepted and (report or excerpt or suspected_checkpoint(text)):
             for g in active_goals(d, t).values(): suspend(g)
             if not report and not excerpt:
                 d.update(phase="quota", incident=new_incident(t, "suspected", source="reply", needs_input=blocked, auto_blocked=True))
@@ -1133,24 +1266,25 @@ class Store:
                 if state == "pending":
                     inc["checkpoint"]["excerpt"] = excerpt or text[:1200]
             return {"reported_limit": report, "suspected_checkpoint": not report, "needs_input": blocked}
-        if decision or d.get("mod_veto"):
-            for r in stops.values():
-                if r["candidate"]: r.update(candidate=None, note={"code": "decision" if decision else "run-failed"})
-        accepted = [k for k, r in stops.items() if r["candidate"]]
+        hold = "decision" if decision else "run-failed" if d.get("mod_veto") else None
         notes = {}
         for label, r in stops.items():
             g = d["goals"].get(label)
             if not g or h(j(g["spec"]).encode()) != r["spec"]: continue
             kept = g["candidate"]
             if r["candidate"]:
-                g["candidate"] = r["candidate"] | {"id": new_id(), "since": t, "suspended": False}
-                g.update(completed=not d["pending_result"], allow_flagged=False)
-            elif kept and accepted and r["same"] and r["note"]["code"] == "marker-other":
-                kept.update(id=new_id(), since=t, suspended=False)      # this turn finished another tracked goal
+                g["candidate"] = r["candidate"] | {"id": new_id(), "since": t, "suspended": bool(hold), "owner": owner}
+                if hold:
+                    g["candidate"]["needs_confirmation"] = True
+                    r["note"] = {"code": hold}
+                g.update(completed=not hold and (not d["pending_result"] or d["conflict"] and not owner), allow_flagged=False)
+            elif kept and accepted and not hold and not kept.get("needs_confirmation") and r["same"] and r["note"]["code"] == "marker-other":
+                kept.update(id=new_id(), since=t, suspended=False, owner=owner)      # this turn finished another tracked goal
                 g["completed"] = not d["pending_result"]
                 r["note"] = None
             elif kept:
                 suspend(g)
+            if g["completed"]: apply_pending_review(g)
             g["note"] = r["note"] and r["note"] | {"at": t}
             notes[label] = r["note"]["code"] if r["note"] else "accepted"
         pending = [g for g in active_goals(d, t).values() if not g["completed"]]
@@ -1197,6 +1331,7 @@ class Store:
                 if w.get("status") == "rejected": spent[name] = {"at": w["resetsAt"], "seen": t}
         kind, at, rejected = info.get("rateLimitType"), info.get("resetsAt"), info.get("status") == "rejected"
         known = isinstance(kind, str) and (kind in WINDOWS or kind.startswith("seven_day_"))
+        if known and kind.startswith("seven_day_"): kind = "model:" + kind[len("seven_day_"):]
         with self.tx() as c:
             v, d = self._get(c, s)
             if not d or not owner or d["lease"] != owner: return False
@@ -1232,20 +1367,32 @@ class Store:
     def _tried(old, t): return {"tried": t, "log": [x for x in old.get("log", ()) if x > t - 86400] + [t]}
 
     def _flag(self, c, sessions=None):
-        """PostToolBatch hooks only start Python while this file exists, so ordinary tool calls cost one shell test."""
+        """PostToolBatch skips the database when this file is absent. POSIX also skips Python."""
         if sessions is not None: self._put(c, "notices", sessions or None)
         flag = self.home / "notice"
         if self._meta(c, "wrap") or self._meta(c, "notices"): flag.touch(mode=0o600)
         else: flag.unlink(missing_ok=True)
 
-    def usage_reading(self, windows, source="usage"):
+    def usage_reading(self, windows, source="usage", *, weekly_only=False):
         with self.tx() as c:
             t = self.clock()
+            weekly_only = weekly_only and "five_hour" not in windows and "seven_day" in windows
+            if weekly_only:
+                usage = self._meta(c, "usage") or {}
+                if "five_hour" in usage.get("windows", {}):
+                    del usage["windows"]["five_hour"]
+                    self._put(c, "usage", usage)
             self._reading(c, windows, source, t)
             limits = self._limits(c)
             for row in c.execute("select sid,version,body from sessions").fetchall():
                 d = json.loads(row["body"])
-                if self._confirm(d, windows, t, limits): self._save(c, row["sid"], row["version"], d)
+                # Only for recovery of a previously timed stop. Never show a
+                # synthetic bar or use it as evidence of a new interruption.
+                reset = (d["incident"] or {}).get("reset_at")
+                reading = windows
+                if weekly_only and reset and t >= reset + GRACE:
+                    reading = windows | {"five_hour": {"used": 0, "resets_at": None}}
+                if self._confirm(d, reading, t, limits): self._save(c, row["sid"], row["version"], d)
             cool = self._meta(c, "cooldown")
             if cool and not self._full(windows, t): self._put(c, "cooldown", None)
 
@@ -1263,14 +1410,26 @@ class Store:
                 inc["checked"] = t  # a later limit in another session cannot explain this stop
                 return True
         full = self._full(windows, t, inc["kind"])
+        kind = inc["kind"]
+        required = set(inc.get("required", ()))
+        if kind in WINDOWS or (kind or "").startswith("model:"): required.add(kind)
+        required.update(k for k, w in windows.items() if k in WINDOWS and w["used"] >= 100)
+        inc["required"] = sorted(required)
+        missing = required - windows.keys()
+        unknown_reset = any(w["used"] >= 100 and (w["resets_at"] or 0) <= t
+                            for k, w in windows.items() if k in WINDOWS or k in required)
+        if missing or unknown_reset:
+            inc.update(unverified="missing" if missing else "full", checked_at=t, confirmed=None)
+        else: inc.pop("unverified", None)
         if full:
             kind = max(full, key=lambda k: full[k]["resets_at"])
-            if full[kind]["resets_at"] < (inc["reset_at"] or 0): return False
+            if full[kind]["resets_at"] < (inc["reset_at"] or 0): return True
             cp = inc.get("checkpoint")
             if cp and (cp.get("full") or 0 <= t - inc["seen"] <= 900):
                 cp["full"] = sorted(set(cp.get("full", [])) | full.keys())
             inc.update(kind=kind, reset_at=full[kind]["resets_at"], source="usage", confirmed=None)
             self._stretch(d, t)
+        elif missing or unknown_reset: return True
         elif inc["cause"] in ("reported", "suspected") and inc["reset_at"] is None:
             cp = inc.get("checkpoint")
             # A final turn can finish just before the meter catches up. Recheck
@@ -1282,13 +1441,10 @@ class Store:
                 inc["checked"] = t  # no corroboration; never turn this into a transient 429
         elif inc.get("checkpoint") and set(inc["checkpoint"].get("full", [])) - windows.keys():
             inc["confirmed"] = None
-        elif (inc["kind"] in WINDOWS and inc["kind"] not in windows) or any(w["used"] >= 100 for k, w in windows.items() if k in WINDOWS or k == inc["kind"]):
-            # A full window with a missing or stale reset is not evidence of recovery.
-            inc["confirmed"] = None
         elif inc["reset_at"] is None and not inc["reset_observed"]:
             inc.update(kind=inc["kind"] or "transient", reset_at=t, source="usage", confirmed=t)    # no plan window is used up
         elif t >= (inc["reset_at"] or inc["reset_observed"]) + GRACE: inc["confirmed"] = t
-        else: return False      # an early reading may be cached, so it never shortens a known wait
+        else: return True       # an early reading may be cached, so it never shortens a known wait
         return True
 
     def usage_failed(self, why):
@@ -1311,7 +1467,8 @@ class Store:
             if inc.get("checkpoint"): raise Problem("no-incident", "a checkpoint requires official readings")
             if inc.get("needs_input"): raise Problem("busy", "this checkpoint is waiting for the user or background work")
             if not t <= reset <= t + 9 * 86400 or reset < inc["seen"]: raise Problem("bad-time", "reset time must be future and after incident")
-            self._set_reset(inc, {"5h": "five_hour", "weekly": "seven_day"}.get(kind, kind), reset, "user")
+            inc.update(kind={"5h": "five_hour", "weekly": "seven_day"}.get(kind, kind), reset_at=reset, source="user", confirmed=None)
+            inc.pop("unverified", None)
             inc["auto_blocked"] = False
             self._stretch(d, t)
             return {"reset": reset, "kind": kind, "incident": inc["id"]}
@@ -1335,10 +1492,11 @@ class Store:
             label, g = self.pick_goal(d, goal)
             k = g["candidate"]
             if not k: raise Problem("marker", "there is no completion to confirm")
-            if d["phase"] == "active" or d["incident"]: raise Problem("busy", "wait until the session is idle")
-            if fingerprint(collect(d["root"], g["spec"])) != k["hashes"]: raise Problem("changed", "evidence changed since that completion; ask Claude for a new finished line")
-            k.update(id=new_id(), since=t, suspended=False)
+            if d["phase"] == "active" or d["incident"] or d["pending_result"] or d["conflict"]: raise Problem("busy", "wait until the session is idle")
+            if fingerprint(collect(working_dir(d), g["spec"])) != k["hashes"]: raise Problem("changed", "evidence changed since that completion; ask Claude for a new finished line")
+            k.update(id=new_id(), since=t, suspended=False, needs_confirmation=False)
             g.update(note=None, completed=True)
+            apply_pending_review(g)
             return {"goal": label}
         return self.update(s, "confirmed", change)
 
@@ -1358,7 +1516,7 @@ class Store:
             k = g["candidate"]
             if not g["enabled"] or not k: raise Problem("marker", "there is no completion to review")
             if k["suspended"] or d["incident"] or d["phase"] == "active": raise Problem("busy", "confirm the completion before retrying")
-            if fingerprint(collect(d["root"], g["spec"])) != k["hashes"]: raise Problem("changed", "evidence changed since that completion; ask Claude for a new finished line")
+            if fingerprint(collect(working_dir(d), g["spec"])) != k["hashes"]: raise Problem("changed", "evidence changed since that completion; ask Claude for a new finished line")
             k.update(id=new_id(), suspended=False, tries=0, retry_at=0)
             g.update(granted=g["granted"] + 1, finished=None, reviewed=None, monitor=True, allow_flagged=bool(allow_flagged))
             return {"goal": label}
@@ -1377,7 +1535,10 @@ class Store:
         with self.tx() as c:
             v, d = self._get(c, s)
             if d is None or (not problem and key not in d["blocked"]): return
-            if problem: d["blocked"][key] = problem | {"action": action, "goal": goal, "at": self.clock()}
+            if problem:
+                old, now = d["blocked"].get(key, {}), self.clock()
+                since = old.get("since", now) if old.get("code") == problem["code"] else now
+                d["blocked"][key] = problem | {"action": action, "goal": goal, "at": now, "since": since}
             else: del d["blocked"][key]
             self._save(c, s, v, d)
 
@@ -1408,7 +1569,7 @@ class Store:
     def idle_client(d, live):
         """An opted-in in-place resume must see exactly one identifiable, idle, local client."""
         if (not live or live.get("duplicate") or live.get("kind") != "interactive" or live.get("status") != "idle"
-                or live.get("waitingFor") or client_root(live.get("cwd")) != client_root(d["root"]) or type(live.get("pid")) is not int
+                or live.get("waitingFor") or client_root(live.get("cwd")) != client_root(working_dir(d)) or type(live.get("pid")) is not int
                 or live["pid"] <= 0 or type(live.get("startedAt")) not in (int, float) or live["startedAt"] <= 0):
             return None
         return [live["pid"], live["startedAt"]]
@@ -1418,6 +1579,7 @@ class Store:
         if g["finished"]: return gate("finished")
         if t < d["last"] - CLOCK_SLACK: return gate("clock")
         if t >= g["deadline"]: return gate("deadline")
+        if d.get("cwd_unverified"): return gate("session-folder")
         if d["conflict"]: return gate("conflict")
         if g["review"] == "none": return gate("quota") if d["incident"] else gate("tracking")
         if d["jobs"]: return gate("jobs")
@@ -1446,6 +1608,7 @@ class Store:
         if not active_goals(d, t): return gate("deadline")
         if d["mode"] != "managed": return gate("observe")
         if all(g["completed"] for g in active_goals(d, t).values()): return gate("goals-done")
+        if d.get("cwd_unverified"): return gate("session-folder")
         if d["conflict"]: return gate("conflict")
         if d["jobs"]: return gate("jobs")
         if not d["external"]: return gate("external")
@@ -1460,7 +1623,8 @@ class Store:
         if cp and not checkpoint_allowed(d, i): return gate("checkpoint")
         reset = i["reset_at"] or i["reset_observed"]
         if not reset: return gate("no-reset")
-        if t < reset + GRACE: return gate("grace", reset + GRACE)
+        after = max(reset + GRACE, i.get("failed_at", 0) + GRACE)
+        if t < after: return gate("grace", after)
         where = self.presence(d, s, agents)
         if where == "busy": return gate("busy")
         if where != "closed":
@@ -1474,7 +1638,8 @@ class Store:
                 if not idle or idle["client"] != client: return gate("idle-check", t + IDLE_SECONDS)
                 until = max(d["last"], idle["since"]) + IDLE_SECONDS
                 if t < until: return gate("idle-check", until)
-            if t < reset + NATIVE_FIRST: return gate("native-first", reset + NATIVE_FIRST)
+            until = max(reset, i.get("wake", 0)) + NATIVE_FIRST
+            if t < until: return gate("native-first", until)
         return None
 
     def _budget(self, c, d, g, s, action, t, own=None):
@@ -1505,7 +1670,7 @@ class Store:
         usage = self._meta(c, "usage") or {}
         full = self._full(usage.get("windows") or {}, t)
         if full: return gate("used-up", max(w["resets_at"] for w in full.values()) + GRACE)
-        if len(rows) >= limits["resume_per_day"]: return gate("budget", min(r["ts"] for r in rows) + 86400)
+        if len(rows) >= limits["resume_per_day"]: return gate("budget", min((r["ts"] for r in rows), default=t) + 86400)
         last = max((r["ts"] for r in rows), default=0)
         if t < last + limits["resume_gap_minutes"] * 60: return gate("spacing", last + limits["resume_gap_minutes"] * 60)
         cp = d["incident"].get("checkpoint")
@@ -1544,7 +1709,7 @@ class Store:
             bucket = d["goals"][goal]["candidate"]["id"] if action == "review" else d["incident"]["id"]
             q = Claim(new_id(), s, goal, action, how, v, bucket, d)
             c.execute("insert into actions(id,sid,goal,action,bucket,status,ts,body) values(?,?,?,?,?,?,?,?)",
-                      (q.id, s, goal, action, bucket, "claimed", t, j({"pid": os.getpid(), "how": how, "automatic": automatic})))
+                      (q.id, s, goal, action, bucket, "claimed", t, j({"pid": os.getpid(), "pid_start": process_start(os.getpid()), "how": how, "automatic": automatic})))
             self._event(c, s, "claim-" + action, t, {"id": q.id, "goal": goal})
             return q, None
 
@@ -1558,17 +1723,20 @@ class Store:
                             (q.id, q.session, q.action, q.bucket)).fetchone()
             if not row: return None
             body = json.loads(row["body"])
+            if body.get("stop"):
+                c.execute("update actions set status='stopped',body=? where id=?", (j(body | {"ended": t, "reason": "stopped"}), q.id))
+                return None
             if mod_pid is not None:
                 offer = body.get("offer") or {}
                 if (q.action != "resume" or q.how != "mod" or body["how"] != "idle" or not d
                         or not offer or offer["version"] != v or t > offer["until"]
-                        or not alive(body["pid"]) or mod_pid != offer["client"][0]
+                        or not same_process(body["pid"], body.get("pid_start")) or mod_pid != offer["client"][0]
                         or self.idle_client(d, (agents or {}).get(q.session)) != offer["client"]
                         or not self._monitored(d, "resume", None, t)
                         or d["permissions"] != "project" or d["model"] or d["when_open"] != "idle"
                         or not d["incident"] or d["incident"]["id"] != q.bucket):
                     return None
-                body.update(how="mod", client_pid=mod_pid)
+                body.update(how="mod", client_pid=mod_pid, client_start=process_start(mod_pid))
             elif q.how == "mod": return None
             if q.action == "resume":
                 ok = (d and v == q.version and not self.resume_gate(d, q.session, t, agents)
@@ -1595,7 +1763,7 @@ class Store:
                     d.update(in_process=q.id, pending_result=True, incident=None, signals={}, phase="active", host="open")
                 else:
                     for g in d["goals"].values(): suspend(g)
-                    d.update(lease=q.id, pids=[os.getpid()], host="open", phase="active", pending_result=True, incident=None, signals={},
+                    d.update(lease=q.id, **owner_fields(), host="open", phase="active", pending_result=True, incident=None, signals={},
                              idle_owner=q.how == "idle")
                 self._save(c, q.session, v, d)
             if c.execute("update actions set status='dispatching',ts=?,body=? where id=? and status='claimed'", (t, j(body), q.id)).rowcount != 1:
@@ -1656,8 +1824,13 @@ class Store:
             if d["phase"] == "active": d["phase"] = "error"
         for g in d["goals"].values():
             if not g["candidate"] or g["candidate"]["suspended"]: continue
-            if status == "submitted": g["completed"] = True
-            else: suspend(g)
+            if status == "submitted":
+                g["completed"] = True
+                apply_pending_review(g)
+            else:
+                suspend(g)
+                g["candidate"]["needs_confirmation"] = True
+                g["note"] = {"code": "run-failed", "at": t}
         self._save(c, s, v, d)
         c.execute("update actions set status=?,body=? where id=?", (status, j(body | {"ended": t, "reason": reason}), token))
         self._event(c, s, "result-resume", t, {"id": token, "status": status, "how": "mod"})
@@ -1668,7 +1841,7 @@ class Store:
         """Move the open goals to a copy of the conversation, so an open panel and our run never write to one session."""
         child = str(uuid.uuid4())
         n = new_session(d["root"], t) | {k: d[k] for k in ("mode", "when_open", "permissions", "model", "max_turns", "external", "announce", "wrapup", "title", "named", "resumes")}
-        n.update(parent=q.session, lease=q.id, pids=[os.getpid()], host="open", phase="active", pending_result=True)
+        n.update(cwd=working_dir(d), parent=q.session, lease=q.id, **owner_fields(), host="open", phase="active", pending_result=True)
         for label, g in active_goals(d, t).items():
             n["goals"][label] = json.loads(j(g)) | {"candidate": None, "note": None, "completed": False, "allow_flagged": False}
             g.update(enabled=False, monitor=False, moved=child)
@@ -1693,16 +1866,43 @@ class Store:
             d.update(incident=q.context["incident"], phase="quota")
             self._save(c, q.session, v, d)
 
+    def _request_stop(self, c, action, body):
+        if body.get("how") == "mod":
+            atomic(private(self.home / "mod-inbox") / ("stop-" + action), "stop")
+        c.execute("update actions set body=? where id=?", (j(body | {"stop": True}), action))
+
     def stop(self, action):
         """Ask a running step to end. Its own process sees this within a second and stops only the client it started."""
         with self.tx() as c:
-            row = c.execute("select body from actions where id=? and status='dispatching'", (action,)).fetchone()
+            row = c.execute("select body from actions where id=? and status in ('claimed','dispatching')", (action,)).fetchone()
             if not row: raise Problem("not-running", "this step is not running")
-            body = json.loads(row["body"])
-            if body.get("how") == "mod":
-                atomic(private(self.home / "mod-inbox") / ("stop-" + action), "stop")
-            c.execute("update actions set body=? where id=?", (j(body | {"stop": True}), action))
+            self._request_stop(c, action, json.loads(row["body"]))
         return {"stopping": action}
+
+    def unlock(self, s, token):
+        """Explicit recovery for a stale reservation on systems without process metadata."""
+        with self.tx() as c:
+            v, d = self._get(c, sid(s))
+            if not d or not token: raise Problem("not-running", "no matching reservation")
+            t = self.clock()
+            row = c.execute("""select sid,body from actions where id=? and status in ('claimed','dispatching')
+                               and (sid=? or json_extract(body,'$.child')=?)""", (token, s, s)).fetchone()
+            body = json.loads(row["body"]) if row else {}
+            if body.get("child") and body["child"] != s: raise Problem("moved", "release the copy, not its parent")
+            if not row and d["lease"] != token: raise Problem("not-running", "no matching reservation")
+            if body.get("how") == "mod":
+                self._end_mod(c, s, token, body, "unknown", t)
+            else:
+                if d["lease"] == token:
+                    for g in d["goals"].values(): suspend(g)
+                    d.update(lease=None, pids=[], starts={}, pending_result=False, conflict=False,
+                             phase="error", host="unknown", waiting=None)
+                    self._save(c, s, v, d)
+                if row:
+                    c.execute("update actions set status='uncertain',body=? where id=?",
+                              (j(body | {"reason": "process-gone", "ended": t, "stop": True}), token))
+            self._event(c, s, "owner-lost", t, {"by": "user", "id": token})
+        return {"released": token}
 
     def stopping(self, action):
         with self.tx(False) as c:
@@ -1711,9 +1911,9 @@ class Store:
 
     def finish(self, q, status, detail, verdict=None, again=None):
         """`again`: seconds until the same completion may be tried once more after a passing failure."""
-        if q.action == "review" and verdict == "complete":
+        if q.action == "review" and verdict:
             goal = q.context["goals"][q.goal]
-            try: unchanged = fingerprint(collect(q.context["root"], goal["spec"])) == goal["candidate"]["hashes"]
+            try: unchanged = fingerprint(collect(working_dir(q.context), goal["spec"])) == goal["candidate"]["hashes"]
             except Problem: unchanged = False
         with self.tx() as c:
             t = self.clock()
@@ -1723,11 +1923,25 @@ class Store:
                 v, d = self._get(c, q.session)
                 g = d and d["goals"].get(q.goal)
                 k = g and g["candidate"]
-                current = bool(k and k["id"] == q.bucket and not k["suspended"] and g["enabled"] and not g["finished"])
-                if verdict == "complete" and (not current or not unchanged):
+                original = q.context["goals"][q.goal]
+                same = bool(k and g["enabled"] and not g["finished"] and g["created"] == original["created"]
+                            and g["spec"] == original["spec"] and evidence_key(k) == evidence_key(original["candidate"])
+                            and working_dir(d) == working_dir(q.context))
+                current = same and not k["suspended"]
+                # A different goal may still be in progress. Keep the verdict
+                # bound to the evidence until a clean Stop revalidates it.
+                if same and k["suspended"] and verdict and unchanged:
+                    g["pending_review"] = {"action": q.id, "backend": original["review"], "status": status,
+                                           "verdict": verdict, "ts": t, "key": evidence_key(k)}
+                    self._save(c, q.session, v, d)
+                if verdict and (not same or not unchanged):
                     status, detail, verdict = "hold", {**detail, "reason": "changed"}, None
                     detail.pop("verdict", None)
                     if current: suspend(g)
+                if current and detail.get("reason") in ("changed", "file-missing", "file-kind", "file-unreadable", "criterion"):
+                    suspend(g)
+                    k["needs_confirmation"] = True
+                    g["note"] = {"code": "changed", "at": t}
             c.execute("update actions set status=?,body=? where id=?", (status, j(json.loads(row["body"]) | detail | {"ended": t}), q.id))
             self._event(c, q.session, "result-" + q.action, t, {"id": q.id, "goal": q.goal, "status": status})
             if q.action != "review" or not current: return status
@@ -1735,22 +1949,25 @@ class Store:
             tries = k.get("tries", 0) if k else 0
             if again and k and k["id"] == q.bucket and tries < 2:
                 k.update(id=new_id(), tries=tries + 1, retry_at=t + again * 3 ** tries)
-            g["reviewed"] = {"action": q.id, "status": status, "verdict": verdict, "ts": t, "key": evidence_key(frozen) if status in ("reviewed", "handoff_ready", "queued_unverified") else None}
+            g["reviewed"] = {"action": q.id, "backend": original["review"], "status": status, "verdict": verdict, "ts": t, "key": evidence_key(frozen) if status in ("reviewed", "handoff_ready", "queued_unverified") else None}
             if verdict == "complete": g.update(finished=t, monitor=False)
             self._save(c, q.session, v, d)
             return status
 
     # ------------------------------------------------------------ runs of our own
 
-    def lease(self, s, headless=False):
+    def lease(self, s, headless=False, *, interactive_new=False):
         token = new_id()
         def change(d, t):
-            if d["mode"] != "managed" or not d["enabled"] or not active_goals(d, t): raise Problem("not-managed", "not eligible for a managed launch")
+            if d.get("cwd_unverified"): raise Problem("other-project", "cannot verify session directory")
+            manual = interactive_new and not headless and d["phase"] == "enrolled" and not d["heard"]
+            if (d["mode"] != "managed" and not manual) or not d["enabled"] or not active_goals(d, t):
+                raise Problem("not-managed", "not eligible for a managed launch")
             if d["lease"] or d.get("in_process") or d["conflict"]: raise Problem("owner", "another run still owns this session")
             if d["host"] == "open": raise Problem("open", "the session appears to be open elsewhere")
             if d["incident"]: raise Problem("quota", "a usage limit is unresolved; wait for the reset or continue by hand")
             for g in d["goals"].values(): suspend(g)
-            d.update(lease=token, pids=[os.getpid()], host="open", phase="active", last=t, pending_result=headless)
+            d.update(lease=token, **owner_fields(), host="open", phase="active", last=t, pending_result=headless)
             return {"lease": token}
         self.update(s, "owner-start", change)
         return token
@@ -1760,6 +1977,7 @@ class Store:
             v, d = self._get(c, s)
             if d and d["lease"] == token:
                 d["pids"].append(pid)
+                d.setdefault("starts", {})[str(pid)] = process_start(pid)
                 self._save(c, s, v, d)
                 self._action_pid(c, token, pid)
 
@@ -1768,7 +1986,8 @@ class Store:
 
     @staticmethod
     def _action_pid(c, token, pid):
-        c.execute("update actions set body=json_set(body,'$.client_pid',?) where id=? and status='dispatching'", (pid, token))
+        c.execute("update actions set body=json_set(body,'$.client_pid',?,'$.client_start',?) where id=? and status='dispatching'",
+                  (pid, process_start(pid), token))
 
     def waiting(self, s, token, until, kind):
         """The official client reports that it waits for a reset in place."""
@@ -1782,51 +2001,65 @@ class Store:
                 for g in active_goals(d, self.clock()).values(): g["deadline"] = max(g["deadline"], min(until + 86400, g["created"] + MAX_HOURS * 3600))
             self._save(c, s, v, d)
 
-    def release(self, s, token, known=True, success=None, partial=False):
+    def release(self, s, token, known=True, success=None, partial=False, denied=False):
         def change(d, t):
             if d["lease"] != token: raise Problem("owner", "lease mismatch")
             if not known: return {"process": "unknown; retained lease"}
-            fresh = [g for g in d["goals"].values() if g["candidate"] and not g["candidate"]["suspended"]]
-            if success is False or (d["pending_result"] and not success):
-                for g in fresh: g.update(candidate=None, note={"code": "run-failed", "at": t})
-                if not d["incident"]: d["phase"] = "closed" if partial else "error"
+            fresh = [g for g in d["goals"].values() if g["candidate"] and not g["candidate"]["suspended"]
+                     and g["candidate"].get("owner", token) == token]
+            if d["conflict"] or success is False or (d["pending_result"] and not success):
+                for g in fresh:
+                    suspend(g)
+                    g["note"] = {"code": "run-failed", "at": t}
+                    if denied: g["candidate"]["needs_confirmation"] = True
+                    else: g["candidate"] = None
+                if not d["incident"] and not d["conflict"]: d["phase"] = "closed" if partial else "error"
             else:
-                for g in fresh: g["completed"] = True
+                for g in fresh:
+                    g["completed"] = True
+                    apply_pending_review(g)
                 if not d["incident"]: d["phase"] = "closed"
-            if d["conflict"] and d["incident"]: d["incident"]["manual_attempt"] = True
             idle_owner = d.pop("idle_owner", False)
-            if idle_owner and not d["incident"] and d["phase"] == "closed": d["phase"] = "idle"
-            d.update(lease=None, pids=[], host="open" if idle_owner or d["conflict"] else "closed", conflict=False, pending_result=False, waiting=None)
-            return {"process": "exited", "success": success}
+            if idle_owner and not d["incident"] and d["phase"] == "closed" and not d["conflict"]: d["phase"] = "idle"
+            conflict = d["conflict"]
+            d.update(lease=None, pids=[], host=d["host"] if conflict else "open" if idle_owner else "closed", conflict=False, pending_result=False, waiting=None)
+            return {"process": "exited", "success": success, "conflict": conflict}
         return self.update(s, "owner-exit", change)
 
-    def reap(self, agents):
+    def reap(self, agents, *, poll=False):
         """A reboot or a killed window must not leave steps 'running' or sessions locked forever."""
         with self.tx() as c:
             t = self.clock()
+            last_poll = self._meta(c, "last_poll")
+            gap = bool(last_poll and (t - last_poll > 360 or t < last_poll - CLOCK_SLACK))
+            if gap or (poll and (not last_poll or t - last_poll >= 20)): self._put(c, "last_poll", t)
             for row in c.execute("select id,sid,ts,body from actions where status in ('claimed','dispatching')").fetchall():
                 body = json.loads(row["body"])
                 if body.get("how") == "mod":
                     timeout = 10800 if body.get("started") else 60
-                    if t - row["ts"] >= timeout or not alive(body.get("client_pid")):
+                    if t - row["ts"] >= timeout or not same_process(body.get("client_pid"), body.get("client_start")):
                         self._end_mod(c, row["sid"], row["id"], body, "unknown", t)
                     continue
-                if t - row["ts"] < 60 or alive(body.get("pid")): continue
+                if 0 <= t - row["ts"] < 60 or same_process(body.get("pid"), body.get("pid_start")): continue
                 if "dispatched" not in body:
                     c.execute("delete from actions where id=?", (row["id"],))
                     self._event(c, row["sid"], "claim-released", t, {"id": row["id"]})
                     continue
-                if alive(body.get("client_pid")): continue
+                if same_process(body.get("client_pid"), body.get("client_start")): continue
                 c.execute("update actions set status='uncertain',body=? where id=?", (j(body | {"reason": "process-gone", "ended": t}), row["id"]))
                 self._event(c, row["sid"], "process-gone", t, {"id": row["id"]})
             for row in c.execute("select sid,version,body from sessions").fetchall():
                 d, s = json.loads(row["body"]), row["sid"]
-                changed = False
                 live = agents.get(s) if agents is not None else None
-                if d["lease"] and d["pids"] and (not live or d.get("idle_owner")) and not any(alive(p) for p in d["pids"]):
+                changed = self._bind_legacy(c, s, d, (live or {}).get("cwd"))
+                if gap and d["incident"] and not attempted(d["incident"]):
+                    if d["agent"]: d["agent"].pop("idle", None)
+                    d["incident"]["wake"], changed = t, True
+                if d["lease"] and (not d["pids"] or not live or d.get("idle_owner")) and not any(
+                        same_process(p, d.get("starts", {}).get(str(p))) for p in d["pids"]):
                     lost = d["pending_result"]           # an unattended run counts only with its result; a terminal session was validated live
                     for g in d["goals"].values():
-                        if not g["candidate"] or g["candidate"]["suspended"]: continue
+                        if not g["candidate"] or g["candidate"]["suspended"] or g["candidate"].get("owner", d["lease"]) != d["lease"]: continue
                         g.update({"candidate": None, "note": {"code": "run-failed", "at": t}} if lost else {"completed": True})
                     d.update(lease=None, pids=[], host="open" if d.pop("idle_owner", False) else "closed", phase="error" if lost else "quota" if d["incident"] else "closed",
                              conflict=False, pending_result=False, waiting=None)
@@ -1853,7 +2086,7 @@ class Store:
                     if not d["agent"]: d["agent"], changed = {"since": t, "missing": None}, True
                     if d["agent"]["missing"]: d["agent"]["missing"], changed = None, True
                     if d["host"] != "open": d["host"], changed = "open", True
-                    if live.get("name") and live["name"] != d["title"] and not d["named"]: d["title"], changed = live["name"][:200], True
+                    if live.get("name") and live["name"][:200] != d["title"] and not d["named"]: d["title"], changed = live["name"][:200], True
                 elif agents is not None and d["agent"] and d["host"] == "open" and not d["lease"]:
                     missing = d["agent"]["missing"]
                     if missing is None: d["agent"]["missing"], changed = t, True
@@ -1876,8 +2109,8 @@ class Store:
         """Only one window or terminal dispatches at a time; the others just watch."""
         with self.tx() as c:
             t, now = self.clock(), self._meta(c, "runner")
-            if now and now["id"] != me and t - now["beat"] < RUNNER_TTL: return False, now
-            if not now or now["id"] != me or t - now["beat"] > RUNNER_TTL / 4:       # a needless write would wake every window
+            if now and now["id"] != me and 0 <= t - now["beat"] < RUNNER_TTL: return False, now
+            if not now or now["id"] != me or not 0 <= t - now["beat"] <= RUNNER_TTL / 4:       # a needless write would wake every window
                 now = {"id": me, "label": label, "beat": t}
                 self._put(c, "runner", now)
             return True, now

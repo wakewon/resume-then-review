@@ -22,15 +22,13 @@ def main():
         project, clients, profile, packages = (base / x for x in ("project", "bin", "profile", "ext"))
         for folder in (project, clients, profile / "User"): folder.mkdir(parents=True)
         (project / "proof.txt").write_text("rows=1\n")
-        for name, code in (("claude", test_run.CLAUDE), ("codex", test_run.CODEX)):
-            (clients / name).write_text(f"#!{sys.executable}\n{code}")
-            (clients / name).chmod(0o755)
+        prelude = test_run.fixtures(clients)
         (clients / "claude.json").write_text(json.dumps({"tool": "-", "home": "-"}))
         (clients / "codex.json").write_text(json.dumps({"verdict": test_run.verdict("rework", "line 3 is wrong")}))
         (profile / "User/settings.json").write_text(json.dumps({"sessionWatch.prefix": str(base / "local"), "security.workspace.trust.enabled": False,
             "telemetry.telemetryLevel": "off", "update.mode": "none", "extensions.autoUpdate": False, "extensions.autoCheckUpdates": False, "workbench.startupEditor": "none"}))
         env = {k: v for k, v in os.environ.items() if not k.startswith(("VSCODE_", "ELECTRON_"))}
-        env |= {"PATH": f"{clients}{os.pathsep}/usr/bin:/bin", "XDG_STATE_HOME": str(base / "state")}
+        env |= {"PATH": str(clients) + os.pathsep + (env["PATH"] if os.name == "nt" else "/usr/bin:/bin"), "XDG_STATE_HOME": str(base / "state")}
         own = [f"--user-data-dir={profile}", f"--extensions-dir={packages}"]
 
         vsix = base / "package.vsix"
@@ -40,6 +38,23 @@ def main():
         listed = subprocess.run([str(cli), *own, "--list-extensions", "--show-versions"], env=env, check=True, timeout=60, capture_output=True, text=True).stdout
         if "session-watch-local.session-watch@" not in listed: sys.exit("VS Code did not install the package: " + listed)
         with zipfile.ZipFile(vsix) as z: z.extractall(base / "unpacked")
+        # VS Code keeps globalState in memory in extension tests and refuses
+        # modal dialogs. Supply the prior opt-in only to this temporary host.
+        extension = base / "unpacked/extension"
+        package = extension / "package.json"
+        manifest = json.loads(package.read_text(encoding="utf-8"))
+        (extension / "test-activate.js").write_text("""
+const real = require('./extension.js');
+exports.deactivate = real.deactivate;
+exports.activate = async context => {
+  await context.globalState.update('consent', 1);
+  return real.activate(context);
+};
+""", encoding="utf-8")
+        package.write_text(json.dumps(manifest | {"main": "./test-activate.js"}), encoding="utf-8")
+        if os.name == "nt":
+            app = P(cli).resolve().parents[1] / "Code.exe"
+            with (base / "unpacked/extension/cli/watch_run.py").open("a", encoding="utf-8") as f: f.write(prelude)
         p = subprocess.run([str(app), str(project), *own, f"--extensionDevelopmentPath={base / 'unpacked/extension'}", f"--extensionTestsPath={HERE / 'integration.js'}",
                             "--disable-gpu", "--skip-welcome", "--skip-release-notes"], env=env, timeout=180, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         lines = p.stdout.splitlines()                 # VS Code itself is talkative

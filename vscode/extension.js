@@ -12,11 +12,15 @@ const NAME = 'Resume Then Review';
 const RUNNING = ['claimed', 'dispatching'];
 const CLAUDE = 'anthropic.claude-code';
 const pauseFor = ms => new Promise(resolve => setTimeout(resolve, ms));
-const real = p => { try { return fs.realpathSync(p); } catch { return p; } };
+const canonical = p => core.fold(fs.realpathSync.native(p));
+const real = p => { try { return canonical(p); } catch { return core.fold(p); } };
+const plain = value => String(value).replace(/\]\s*\(/g, ']（');
+const messageOf = e => ['ENOENT', 'ENOTDIR'].includes(e.code) ? '文件或项目文件夹已移走，请重新选择。' : e.message;
+const gatewayId = g => JSON.stringify(Object.fromEntries(Object.entries(g).sort(([a], [b]) => a.localeCompare(b))));
 const folders = () => (workspace.workspaceFolders || []).filter(f => f.uri.scheme === 'file').map(f => ({root: real(f.uri.fsPath), name: f.name}));
 const titleOf = x => x.title || '会话 ' + x.session.slice(0, 8);
 const cancelled = () => Object.assign(new Error('已取消。'), {code: 'cancelled'});
-const ask2 = async (message, detail, button) => { if (await window.showWarningMessage(message, {modal: true, detail}, button) !== button) throw cancelled(); };
+const ask2 = async (message, detail, button) => { if (await window.showWarningMessage(plain(message), {modal: true, detail: plain(detail)}, button) !== button) throw cancelled(); };
 
 // Match watch_setup.OURS so the preview only shows commands that the installer actually replaces.
 const watchHook = /(?<![\p{L}\p{N}_.-])watch\.py['"]?\s+['"]?--home['"]?\s.+?\s['"]?hook['"]?(?:\s|$)/u;
@@ -25,8 +29,10 @@ function hookPreview(raw) {
   const hooks = Object.create(null);
   for (const [event, groups] of Object.entries(JSON.parse(raw).hooks || {})) {
     for (const group of groups) {
-      const own = (group.hooks || []).filter(h => typeof h?.command === 'string' && watchHook.test(h.command))
-        .map(({type, command, timeout, shell}) => ({type, command, timeout, shell}));
+      const own = (group.hooks || []).filter(h => typeof h?.command === 'string' && (h.args == null ? watchHook.test(h.command)
+        : Array.isArray(h.args) && h.args.every(x => typeof x === 'string') && /(?:^|[\\/])watch\.py$/.test(h.args.at(-4))
+          && h.args.at(-3) === '--home' && h.args.at(-1) === 'hook'))
+        .map(({type, command, args, timeout, shell}) => ({type, command, args, timeout, shell}));
       if (own.length) (hooks[event] ||= []).push({matcher: group.matcher, hooks: own});
     }
   }
@@ -38,6 +44,7 @@ async function activate(context) {
   const log = window.createOutputChannel(NAME, {log: true});
   const changes = new vscode.EventEmitter();
   const tasks = new Set();                  // steps started by this window
+  const backoff = new Map();
   const told = new Set();                   // notifications this window has dealt with
   const bundled = await bundledTool();
   let at = null, view = null, trouble = null;
@@ -132,14 +139,32 @@ async function activate(context) {
     finally { tasks.delete(task); }
   }
 
+  let declined = false, asking;
   function start(items) {
+    if (!items.length) return;
+    if (context.globalState.get('consent') !== 1) {
+      if (!declined && !asking) void consent().then(fresh, e => {
+        declined = true;
+        if (e.code !== 'cancelled') log.error(e.message);
+      });
+      return;
+    }
     for (const item of items) {
       const k = JSON.stringify(item);
-      if (tasks.has(k)) continue;
+      const previous = view.sessions.find(x => x.session === item.session)?.runs[0]?.id;
+      const prior = backoff.get(k);
+      if (tasks.has(k) || (prior && prior.until > Date.now() && prior.previous === previous)) continue;
+      backoff.delete(k);
       tasks.add(k);
       const goal = view.sessions.find(x => x.session === item.session)?.goals.find(g => g.id === item.goal);
       const config = goal?.judge && view.judge;
-      const done = () => { if (tasks.delete(k) && !disposed) void fresh(); };
+      const done = () => {
+        if (!tasks.delete(k) || disposed) return;
+        // A refusal or failed spawn can leave the same step ready. Avoid an
+        // exit -> poll -> spawn loop even when the CLI could not write a record.
+        backoff.set(k, {previous, until: Date.now() + 60000});
+        void fresh();
+      };
       log.info(`${item.action} ${item.session.slice(0, 8)} ${item.goal || ''}`);
       (async () => core.dispatch(at, item, config ? await credential(config) : undefined, done, config))().catch(e => { log.error(e.message); done(); });
     }
@@ -147,21 +172,21 @@ async function activate(context) {
 
   // ------------------------------------------------ telling the user
 
-  const here = x => folders().some(f => core.inside(x.root, f.root) || core.inside(f.root, x.root));
+  const here = x => folders().some(f => f.root === (x.cwd || x.root));
 
   // Every window sees every session. The one with the project open speaks first; the state directory makes sure only one does.
   async function claim(key, x) {
     if (told.has(key)) return false;
     told.add(key);
     await pauseFor(here(x) ? 0 : window.state.focused ? 3000 : 9000);
-    return !disposed && ask('ack', {key}).catch(() => false);
+    return !disposed && ask('ack', {key}).catch(() => { told.delete(key); return false; });
   }
 
   function tell() {
     for (const x of view.sessions) for (const r of x.runs) {
-      if (!r.ack && ![...RUNNING, 'stopped'].includes(r.status) && view.now - (r.ended || r.ts) < 86400) void tellRun(x, r).catch(e => log.error(e.message));
+      if (!r.ack && !RUNNING.includes(r.status) && !(r.status === 'stopped' && (r.stop || r.reason === 'disabled')) && view.now - (r.ended || r.ts) < 86400) void tellRun(x, r).catch(e => log.error(e.message));
     }
-    for (const a of view.attention) if (a.code === 'continue') void tellReset(a).catch(e => log.error(e.message));
+    for (const a of view.attention) if (a.key) void tellReset(a).catch(e => log.error(e.message));
   }
   async function tellRun(x, r) {
     if (!await claim(r.id, x)) return;
@@ -180,14 +205,14 @@ async function activate(context) {
     if (!x || !await claim(a.key, x)) return;
     const [message, buttons] = text.attention(a, x, view.now);
     const go = buttons.find(b => b[1] === 'claude');
-    await offer('info', `${titleOf(x)}：${message}`, {...(go ? {[go[0]]: () => openClaude(x.session, go[2].prompt)} : {}), '查看': () => open('home', x.session)});
+    await offer(a.code === 'continue' ? 'info' : 'warn', `${titleOf(x)}：${message}`, {...(go ? {[go[0]]: () => openClaude(x.session, go[2].prompt)} : {}), '查看': () => open('home', x.session)});
   }
   async function offer(kind, message, buttons) {
-    const pick = await (kind === 'info' ? window.showInformationMessage : window.showWarningMessage)(message, ...Object.keys(buttons));
+    const pick = await (kind === 'info' ? window.showInformationMessage : window.showWarningMessage)(plain(message), ...Object.keys(buttons));
     if (pick) await guard(buttons[pick]);
   }
   async function guard(fn) {
-    try { return await fn(); } catch (e) { if (e.code !== 'cancelled') window.showErrorMessage(`${NAME}：${e.message}`); }
+    try { return await fn(); } catch (e) { if (e.code !== 'cancelled') window.showErrorMessage(plain(NAME + "：" + messageOf(e))); }
   }
 
   // ------------------------------------------------ handing over to the official apps
@@ -195,16 +220,17 @@ async function activate(context) {
   async function openClaude(session, prompt = '') {
     const x = view?.sessions.find(y => y.session === session);
     if (!x || !core.validId(session)) throw new core.Refusal('untracked');
-    checkRoot(x.root);
+    const cwd = x.cwd || x.root;
+    checkSession(x);
     if (prompt) await env.clipboard.writeText(prompt);
     const copied = prompt ? '要发送的内容已复制，粘贴后发送即可。' : '';
     if (['busy', 'idle'].includes(x.presence) && x.client && !/vscode/.test(x.client)) {
-      window.showInformationMessage(`「${titleOf(x)}」还在${x.client === 'cli' ? '终端' : '另一个应用'}里开着，请到那里继续。${copied}`);
+      window.showInformationMessage(plain(`「${titleOf(x)}」还在${x.client === 'cli' ? '终端' : '另一个应用'}里开着，请到那里继续。${copied}`));
       return;
     }
     if (!here(x)) {
-      await ask2('先打开这个会话的项目文件夹', `${x.root}\n\nClaude Code 只能在会话所属的文件夹里打开它。${copied}`, '在新窗口打开项目');
-      await commands.executeCommand('vscode.openFolder', Uri.file(x.root), {forceNewWindow: true});
+      await ask2('先打开这个会话的项目文件夹', `${cwd}\n\nClaude Code 只能在会话所属的文件夹里打开它。${copied}`, '在新窗口打开项目');
+      await commands.executeCommand('vscode.openFolder', Uri.file(cwd), {forceNewWindow: true});
       return;
     }
     if (!vscode.extensions.getExtension(CLAUDE)) throw new Error(`这个窗口没有安装 Claude Code 扩展。可以在终端里运行 claude --resume ${x.session}。${copied}`);
@@ -249,12 +275,13 @@ async function activate(context) {
   }
   async function gatewayState() {
     const g = view?.judge || null;
-    return {config: g || core.defaults, saved: !!g, stored: !!await context.secrets.get(core.secretName), key: !!(g && await credential(g)), tested: !!g && context.globalState.get('gatewayTested') === JSON.stringify(g)};
+    return {config: g || core.defaults, saved: !!g, stored: !!await context.secrets.get(core.secretName), key: !!(g && await credential(g)), tested: !!g && context.globalState.get('gatewayTested') === gatewayId(g)};
   }
   async function enterKey(g) {
     const key = await window.showInputBox({title: `${NAME} · 网关密钥`, prompt: `只会发送到 ${core.endpoint(g)}。请使用网关自己的密钥，不要填 Claude 或 Codex 的登录凭据。`, password: true, ignoreFocusOut: true,
       validateInput: v => /^[!-~]{1,2048}$/.test(v) ? null : '密钥不能为空，也不能包含空格。'});
     if (!key) throw cancelled();
+    await context.globalState.update('gatewayTested', undefined);
     await context.secrets.store(core.secretName, JSON.stringify({scope: core.scope(g), key}));
     return key;
   }
@@ -263,15 +290,22 @@ async function activate(context) {
 
   // Paths in page messages must come from this window, the local project list or a native picker.
   const selected = new Set();
-  const rooted = new Set(['sessions', 'goals', 'goal-save', 'goal-delete', 'goal-check', 'enroll', 'project-add', 'project-drop', 'hooks-plan', 'hooks-apply']);
+  const rooted = new Set(['picked', 'sessions', 'goals', 'goal-save', 'goal-delete', 'goal-check', 'enroll', 'project-add', 'project-drop', 'hooks-plan', 'hooks-apply']);
   function checkRoot(root, allowMissing = false) {
     const known = selected.has(root) || folders().some(f => f.root === root) || view?.projects.some(p => p.root === root);
     if (!known || typeof root !== 'string' || !path.isAbsolute(root)) throw new Error('请先在本窗口选择这个项目文件夹。');
-    if (!allowMissing && (path.relative(fs.realpathSync(root), root) || !fs.statSync(root).isDirectory())) throw new Error('项目路径已变化，请重新选择。');
+    if (!allowMissing) checkFolder(root);
+  }
+  function checkFolder(root) {
+    if (canonical(root) !== core.fold(root) || !fs.statSync(root).isDirectory()) throw new Error('项目路径已变化，请重新选择。');
+  }
+  function checkSession(x) {
+    checkRoot(x.root, true);
+    checkFolder(x.cwd || x.root);
   }
   function localPath(uri) {
     if (uri.scheme !== 'file') throw new Error('请选择本机的文件或文件夹。');
-    return fs.realpathSync(uri.fsPath);
+    return canonical(uri.fsPath);
   }
 
   // The page must present a preview from this host for the exact operation, destination and contents.
@@ -279,8 +313,11 @@ async function activate(context) {
   const previewId = (root, remove, plan) => crypto.createHmac('sha256', previewKey)
     .update(JSON.stringify([root, !!remove, plan.file, plan.expect, plan.after])).digest('hex');
 
-  async function consent() {
-    if (context.globalState.get('consent') === 1) return;
+  function consent() {
+    if (context.globalState.get('consent') === 1) return Promise.resolve();
+    return asking ||= requestConsent().finally(() => { asking = undefined; });
+  }
+  async function requestConsent() {
     await ask2('开启自动步骤前请确认', '• 额度恢复后，会用你已登录的官方 Claude Code 在后台继续「自动续跑」的会话；目标完成后，会用官方 Codex 做一次只读审阅。\n'
       + '• 两边都会消耗你自己的订阅额度，次数有上限，可以在「设置与诊断」里调整。\n• 只在 VS Code 开着、电脑没有休眠时运行。\n• 随时可以用「全部暂停」停下所有自动步骤。', '明白，开启');
     await context.globalState.update('consent', 1);
@@ -289,6 +326,7 @@ async function activate(context) {
   const quiet = new Set(['sessions', 'history', 'goals', 'goal-save', 'goal-delete', 'goal-check', 'hooks-plan', 'picked', 'doctor', 'review', 'purge', 'limits']);    // nothing on the overview changes
   const pass = new Set([...quiet, 'enroll', 'configure', 'rules', 'monitor', 'pause-all', 'unblock', 'disable', 'forget', 'confirm', 'accept', 'retry', 'closed', 'arm', 'job', 'stop', 'project-add', 'project-drop', 'hooks-apply', 'usage']);
   const before = {
+    configure: a => a.options?.mode === 'managed' && view.sessions.some(x => x.session === a.session && x.goals.some(g => g.monitor)) && consent(),
     monitor: a => a.on && consent(),
     enroll: a => a.rules?.monitor && consent(),
     async retry(a) {
@@ -310,8 +348,9 @@ async function activate(context) {
     if (!pass.has(name)) throw new Error('不支持的操作。');
     if (state !== 'ready') return ask(name, args);
     if (rooted.has(name)) checkRoot(args.root, name === 'project-drop');
+    if (name === 'unblock') backoff.clear();
     if (['enroll', 'configure'].includes(name) && args.options?.when_open === 'idle') {
-      await ask2('允许空闲时续写原会话？', '额度恢复后会另起官方 CLI，向同一会话写入。续跑期间请勿在原窗口发消息，同时写入可能丢失消息。检测到冲突时会尝试停止后台续跑，但无法保证没有重叠。结束后请重新打开原会话。', '允许续写');
+      await ask2('允许空闲时续写原会话？', '额度恢复后会优先尝试原进程，必要时另起官方 CLI 向同一会话写入。续跑期间请勿在原窗口发消息，同时写入可能丢失消息。检测到冲突时会尝试停止后台续跑，但无法保证没有重叠。结束后请重新打开原会话。', '允许续写');
     }
     if (name === 'rules' && Object.hasOwn(args.changes || {}, 'monitor')) throw new Error('请通过监控开关开启或暂停自动步骤。');
     if (name === 'hooks-plan' || name === 'hooks-apply') {
@@ -339,7 +378,7 @@ async function activate(context) {
         try {
           if (!['monitor', 'enroll', 'configure'].includes(x?.op)) throw new Error('不支持的批量操作。');
           await op(x.op, x.args);
-        } catch (e) { if (e.code === 'cancelled') throw e; failed.push({i, message: e.message}); }
+        } catch (e) { if (e.code === 'cancelled') throw e; failed.push({i, message: messageOf(e)}); }
       }
       await fresh();
       return failed;
@@ -377,9 +416,9 @@ async function activate(context) {
     async terminal({session, prompt}) {
       const x = view.sessions.find(y => y.session === session);
       if (!x || !text.unstarted(x)) throw new Error('这个会话已经开始过了，请从 Claude Code 里打开它。');
-      checkRoot(x.root);
+      checkSession(x);
       const args = core.argv(at, 'run-owned', session, '--new', ...(prompt ? ['--prompt', prompt] : []));
-      window.createTerminal({name: 'Claude · ' + titleOf(x), cwd: x.root, shellPath: at.python, shellArgs: args, iconPath: new ThemeIcon('eye')}).show();
+      window.createTerminal({name: 'Claude · ' + titleOf(x), cwd: x.cwd || x.root, shellPath: at.python, shellArgs: args, iconPath: new ThemeIcon('eye')}).show();
     },
     claude: ({session, prompt}) => openClaude(session, prompt),
     codex: ({action}) => openCodex(action),
@@ -387,10 +426,15 @@ async function activate(context) {
     packet: ({action}) => openPacket(action),
     rework: ({action}) => rework(action),
     copy: ({value}) => env.clipboard.writeText(String(value).slice(0, 20000)),
-    async 'open-file'({root, file}) {
-      checkRoot(root);
+    async 'open-file'({root, file, session}) {
+      if (session) {
+        const x = view.sessions.find(y => y.session === session && y.root === root);
+        if (!x) throw new core.Refusal('untracked');
+        checkSession(x);
+        root = x.cwd || root;
+      } else checkRoot(root);
       if (typeof file !== 'string' || path.isAbsolute(file) || file.split(/[\\/]/).includes('..')) throw new Error('只能打开项目里的文件。');
-      const full = fs.realpathSync(path.resolve(root, file));
+      const full = canonical(path.resolve(root, file));
       if (!core.inside(full, root) || !fs.statSync(full).isFile()) throw new Error('只能打开项目里的文件。');
       await window.showTextDocument(Uri.file(full), {preview: true, viewColumn: vscode.ViewColumn.Beside});
     },
@@ -415,7 +459,7 @@ async function activate(context) {
       const key = !renew && await credential(g) || await enterKey(g);
       await ask('judge-save', {config: g});
       const {label} = await ask('judge-check', {config: g}, key);
-      await context.globalState.update('gatewayTested', label === 'COMPLETE' ? JSON.stringify(g) : undefined);
+      await context.globalState.update('gatewayTested', label === 'COMPLETE' ? gatewayId(g) : undefined);
       await fresh();
       if (label !== 'COMPLETE') throw new Error(`网关连得上，但样例判断成了 ${label}。请换一个模型再试。`);
     },
@@ -438,7 +482,7 @@ async function activate(context) {
         if (!quiet.has(call)) await fresh();
       }
       answer = {ok: true, value};
-    } catch (e) { answer = {ok: false, code: e.code || 'error', message: e.message, detail: e.detail}; }
+    } catch (e) { answer = {ok: false, code: e.code || 'error', message: messageOf(e), detail: e.detail}; }
     if (panel === source) source.webview.postMessage({reply: seq, ...answer});
   }
 

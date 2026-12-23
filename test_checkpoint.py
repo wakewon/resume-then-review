@@ -31,12 +31,13 @@ class Checkpoint(Base):
         self.reading()
         return self.why("resume", agents=self.live)
 
-    def test_partial_beats_marker(self):
-        inc = self.start(NEAR+"\n"+core.marker(goal()))
-        self.assertIsNone(self.g()["candidate"])
-        self.assertFalse(self.g()["completed"])
+    def test_validated_marker_is_never_sent_to_checkpoint_gateway(self):
+        self.assertIsNone(self.start(NEAR+"\n"+core.marker(goal())))
+        self.assertTrue(self.g()["completed"])
         self.assertNotIn(NEAR, json.dumps(run.overview(self.store), ensure_ascii=False))
-        self.assertEqual(inc["cause"],"suspected")
+
+    def test_partial_without_marker(self):
+        self.assertEqual(self.start()["cause"],"suspected")
         self.assertTrue(self.assess(75))
         self.assertEqual(self.recovered(), "ready")
         self.store.configure(A, when_open="fork")

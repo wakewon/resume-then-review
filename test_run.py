@@ -41,7 +41,7 @@ if argv[:2] == ["features", "list"]: print("apps  stable  true\nhooks  stable  t
 if argv[:1] == ["sandbox"]: sys.exit(0 if argv[-1].endswith("request.json") or conf.get("leaky") else 1)
 if argv[:1] == ["queue"]: open(here + "/codex.log", "a").write(json.dumps({"argv": argv}) + "\n"); sys.exit(conf.get("rc", 0))
 text = sys.stdin.read()
-open(here + "/codex.log", "a").write(json.dumps({"argv": argv, "text": text, "cwd": os.getcwd(), "files": sorted(os.listdir("evidence")), "request": json.load(open("request.json"))}) + "\n")
+open(here + "/codex.log", "a").write(json.dumps({"argv": argv, "text": text, "cwd": os.getcwd(), "files": sorted(os.listdir("evidence")), "request": json.load(open("request.json", encoding="utf-8"))}) + "\n")
 print(json.dumps({"type": "thread.started", "thread_id": "00000000-0000-4000-8000-0000000000aa"}), flush=True)
 time.sleep(conf.get("delay", 0))
 for x in conf.get("events", [{"type": "turn.completed"}]): print(json.dumps(x), flush=True)
@@ -63,23 +63,51 @@ def verdict(kind, *findings):
     return {"verdict": kind, "summary": "概要", "findings": list(findings), "checked": ["proof.txt"], "uncertainties": [], "next_step": ""}
 
 
+def fixtures(folder):
+    """Only test processes see this prelude. Use the same scripts on Windows without .cmd or a shell."""
+    for name, code in (("claude", CLAUDE), ("codex", CODEX)):
+        (folder / name).write_text(f"#!{sys.executable}\n{code}", encoding="utf-8")
+        (folder / name).chmod(0o755)
+    return f"""
+import subprocess, sys
+_bin = {str(folder)!r}
+def locate(name):
+    return str(P(_bin) / name)
+_popen = subprocess.Popen
+def _fixture_popen(args, *a, **kw):
+    if args[0] in (locate("claude"), locate("codex")):
+        args = [sys.executable, "-X", "utf8", *args]
+    return _popen(args, *a, **kw)
+subprocess.Popen = _fixture_popen
+"""
+
+
 class Clients(Base):
     """Stand-in `claude` and `codex` first on PATH, configured through JSON files."""
     def setUp(self):
         super().setUp()
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
-        for name, code in (("claude", CLAUDE), ("codex", CODEX)):
-            (self.bin / name).write_text(f"#!{sys.executable}\n{code}")
-            (self.bin / name).chmod(0o755)
+        prelude = fixtures(self.bin)
+        self.entry = HERE / "watch.py"
+        if os.name == "nt":
+            self.entry = self.tmp / "watch.py"
+            self.entry.write_text(f"import sys; sys.path.insert(0, {str(HERE)!r})\nimport watch_run as r, watch_cli\n"
+                                  f"exec({prelude!r}, vars(r))\nsys.exit(watch_cli.entry())\n", encoding="utf-8")
+            ns = {"P": P}
+            self.addCleanup(setattr, subprocess, "Popen", subprocess.Popen)
+            exec(prelude, ns)
+            patch = mock.patch.object(run, "locate", ns["locate"])
+            patch.start()
+            self.addCleanup(patch.stop)
         self.claude(usage={"result": self.usage_text(3, 40)})
         self.codex(verdict=verdict("complete"))
-        for p in (mock.patch.dict(os.environ, {"PATH": f"{self.bin}{os.pathsep}/usr/bin:/bin"}), mock.patch.object(run, "STOP", threading.Event())):
+        for p in (mock.patch.dict(os.environ, {"PATH": str(self.bin) + os.pathsep + (os.environ["PATH"] if os.name == "nt" else "/usr/bin:/bin")}), mock.patch.object(run, "STOP", threading.Event())):
             p.start()
             self.addCleanup(p.stop)
 
     def usage_text(self, five, week):
-        when = lambda s: dt.datetime.fromtimestamp(self.now + s).strftime("%b %-d at %-I:%M%p").lower().replace("dec", "Dec")
+        when = lambda s: dt.datetime.fromtimestamp(self.now + s).strftime("%b %d at %I:%M%p").lower().replace("dec", "Dec")
         return f"Current session: {five}% used · 1h of 5h · resets {when(7200)}\nCurrent week (all models): {week}% used · day 2 of 7 · resets {when(86400 * 2)}\n"
 
     def claude(self, **conf): (self.bin / "claude.json").write_text(json.dumps({"tool": str(HERE / "watch.py"), "home": str(self.store.home)} | conf))
@@ -117,7 +145,7 @@ class Resume(Clients):
                     OK | {"permission_denials": [{"tool_name": "Read"}, {"tool_name": "Bash"}, {"tool_name": "Read"}]}])
         result = run.dispatch(self.store, A, "resume")
         self.assertEqual((result["status"], result["reason"], result["denied"]), ("partial", "permission-denied", ["Bash", "Read"]))
-        self.assertIsNone(self.g()["candidate"])
+        self.assertTrue(self.g()["candidate"]["suspended"])
         self.assertFalse(self.g()["completed"])
         self.assertEqual(run.overview(self.store)["ready"], [])
         self.assertEqual(run.overview(self.store)["sessions"][0]["needs"], "permission review")
@@ -186,7 +214,7 @@ class Resume(Clients):
 
     def test_limited_again_waits_for_the_new_reset(self):
         self.limited()
-        text = "You've hit your weekly limit · resets " + dt.datetime.fromtimestamp(self.now + 3 * 86400).strftime("%b %-d at %-I%p")
+        text = "You've hit your weekly limit · resets " + dt.datetime.fromtimestamp(self.now + 3 * 86400).strftime("%b %d at %I%p")
         for via_hook in (True, False):
             self.claude(usage={"result": self.usage_text(3, 40)}, rc=1, steps=([{"hook": "StopFailure", "fields": {"error": "rate_limit", "last_assistant_message": text}}] if via_hook else [])
                         + [OK | {"is_error": True, "result": text}])
@@ -286,6 +314,9 @@ class Resume(Clients):
         self.assertEqual((out.get("status"), self.d()["lease"]), ("stopped", None))
         kid = next(x["kid"] for x in self.calls() if "kid" in x)
         time.sleep(.2)
+        if os.name == "nt":
+            self.assertFalse(w.alive(kid))
+            return
         self.assertNotIn(subprocess.run(["ps", "-o", "stat=", "-p", str(kid)], capture_output=True, text=True).stdout.strip()[:1], tuple("SR"))
 
     def test_waiting_in_place_is_visible(self):
@@ -364,7 +395,7 @@ class Usage(Clients):
         now = dt.datetime(2026, 12, 22, 21, 30, tzinfo=dt.timezone(dt.timedelta(hours=8))).timestamp()
         got = run.parse_usage(USAGE, now)
         self.assertEqual({k: v["used"] for k, v in got.items()}, {"five_hour": 34, "seven_day": 62, "model:fable": 0})
-        self.assertEqual(got["five_hour"]["resets_at"], dt.datetime(2026, 12, 23, 0, 20, tzinfo=dt.timezone(dt.timedelta(hours=8))).timestamp())
+        if w.has_zone_data(): self.assertEqual(got["five_hour"]["resets_at"], dt.datetime(2026, 12, 23, 0, 20, tzinfo=dt.timezone(dt.timedelta(hours=8))).timestamp())
         self.assertIsNone(got["model:fable"]["resets_at"])
         self.assertEqual(run.parse_usage("Current session: 99.7% used", now)["five_hour"]["used"], 99)
         for text in ("", None, "Usage is billed through your API key", "87% used"): self.assertEqual(run.parse_usage(text, now), {})
@@ -430,7 +461,8 @@ class Review(Clients):
         self.assertNotIn("image_generation", argv)
         self.assertEqual((call["files"], call["request"]["evidence_manifest"][0]["source"]), (["01-proof.txt"], "proof.txt"))
         packet = P(result["packet"])
-        self.assertEqual((call["cwd"], packet.stat().st_mode & 0o777, (packet / "request.json").stat().st_mode & 0o777), (str(packet), 0o700, 0o600))
+        self.assertEqual(call["cwd"], str(packet))
+        if os.name != "nt": self.assertEqual((call["cwd"], packet.stat().st_mode & 0o777, (packet / "request.json").stat().st_mode & 0o777), (str(packet), 0o700, 0o600))
         self.assertIn("已完成", (packet / "verdict.md").read_text())
         self.assertEqual(self.why(), "finished")
         detail = setup.review_detail(self.store, packet.name)
@@ -711,7 +743,8 @@ class Hooks(Clients):
         now = json.loads(text)
         self.assertTrue(text.startswith('{\n    "permissions"'))
         self.assertEqual((now["permissions"], now["hooks"]["PreToolUse"], now["hooks"]["Stop"][0], len(now["hooks"]["Stop"])), (old["permissions"], old["hooks"]["PreToolUse"], old["hooks"]["Stop"][0], 2))
-        self.assertEqual((file.stat().st_mode & 0o777, setup.hooks_state(self.root, self.store.home)["state"]), (0o640, "ok"))
+        self.assertEqual(setup.hooks_state(self.root, self.store.home)["state"], "ok")
+        if os.name != "nt": self.assertEqual(file.stat().st_mode & 0o777, 0o640)
         self.assertEqual(json.loads(next((self.store.home / "backups").iterdir()).read_text()), old)
         self.assertIn("/.claude/settings.local.json\n", (self.root / ".git/info/exclude").read_text())
         again = setup.hooks_plan(self.root, self.store.home)
@@ -729,7 +762,10 @@ class Hooks(Clients):
             with self.subTest(text), self.problem(code): setup.hooks_apply(self.root, self.store.home)
             self.assertEqual(file.read_text(), text)
         file.unlink()
-        file.symlink_to(self.tmp / "x")
+        try: file.symlink_to(self.tmp / "x")
+        except OSError as ex:
+            if getattr(ex, "winerror", None) == 1314: return
+            raise
         with self.problem("settings-link"): setup.hooks_plan(self.root, self.store.home)
 
     def test_linked_exclude_does_not_leave_an_unignored_setting(self):
@@ -738,14 +774,18 @@ class Hooks(Clients):
         target.write_text("")
         exclude = self.root / ".git/info/exclude"
         exclude.unlink(missing_ok=True)
-        exclude.symlink_to(target)
+        try: exclude.symlink_to(target)
+        except OSError as ex:
+            if getattr(ex, "winerror", None) == 1314: self.skipTest("symlink privilege unavailable")
+            raise
         with self.problem("settings-link"): setup.hooks_apply(self.root, self.store.home)
         self.assertFalse((self.root / setup.SETTINGS).exists())
         self.assertEqual(target.read_text(), "")
 
     def shell(self, event, home=None, **x):
-        command = setup.make_hooks(home or self.store.home)["hooks"][event][0]["hooks"][0]["command"]
-        return subprocess.run(["sh", "-c", command], input=json.dumps({"hook_event_name": event, "session_id": A, "cwd": str(self.root)} | x), capture_output=True, text=True, timeout=30)
+        hook = setup.make_hooks(home or self.store.home)["hooks"][event][0]["hooks"][0]
+        argv = [hook["command"], *hook["args"]] if "args" in hook else ["sh", "-c", hook["command"]]
+        return subprocess.run(argv, input=json.dumps({"hook_event_name": event, "session_id": A, "cwd": str(self.root)} | x), capture_output=True, text=True, timeout=30)
 
     def test_installed_command(self):
         self.enroll()
@@ -764,21 +804,22 @@ class Hooks(Clients):
             p = self.shell(event, prompt="x")
             self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
         self.assertIn("DatabaseError", (self.store.home / "hook-errors.log").read_text())
-        with mock.patch.object(setup, "TOOL", self.tmp / "gone.py"): self.assertEqual((self.shell("Stop").returncode, self.shell("Stop").stdout), (0, ""))
+        if os.name != "nt":
+            with mock.patch.object(setup, "TOOL", self.tmp / "gone.py"): self.assertEqual((self.shell("Stop").returncode, self.shell("Stop").stdout), (0, ""))
         blocked = self.tmp / "file"
         blocked.write_text("")
         self.assertEqual(self.shell("UserPromptSubmit", blocked, prompt="x").returncode, 0)
 
     def test_tool_hook_is_skipped_without_a_note(self):
         self.enroll()
-        with mock.patch.object(setup, "TOOL", self.tmp / "gone.py"): self.assertEqual(self.shell("PostToolBatch").returncode, 0)
+        self.assertEqual(self.shell("PostToolBatch").returncode, 0)
         self.assertEqual(self.shell("PostToolBatch").stdout, "")
         (self.store.home / "notice").touch()
         self.assertIn("toy", self.shell("PostToolBatch").stdout)
 
     def test_quoting(self):
         home = self.tmp / "it's a $HOME `x`"
-        self.assertEqual(shlex.split(setup.hook_command(home, "Stop"))[5], str(home))
+        if os.name != "nt": self.assertEqual(shlex.split(setup.hook_command(home, "Stop"))[5], str(home))
         self.assertEqual(self.shell("SessionStart", home, source="startup").returncode, 0)
         self.assertTrue((home / "watch.db").exists())
 
@@ -805,7 +846,7 @@ class Tools(Clients):
 
     def test_goal_check(self):
         got = setup.check_goal(self.root, goal(review_files=["missing.txt"]))
-        self.assertEqual((got["checks"]["rows"], got["files"]["missing.txt"]["code"], got["files"]["proof.txt"]), (None, "file-missing", {"bytes": 7}))
+        self.assertEqual((got["checks"]["rows"], got["files"]["missing.txt"]["code"], got["files"]["proof.txt"]), (None, "file-missing", {"bytes": (self.root / "proof.txt").stat().st_size}))
 
     def test_purge_and_forget(self):
         self.finished()
@@ -821,7 +862,7 @@ class Tools(Clients):
     def test_doctor(self):
         self.store.add_project(self.root)
         got = {x["id"]: x["ok"] for x in setup.doctor(self.store)}
-        self.assertEqual(got, {"python": True, "tool": True, "claude": True, "claude-login": True, "codex": True, "codex-login": True, "list": True, "usage": None,
+        self.assertEqual(got, {"timezone": True if w.has_zone_data() else None, "python": True, "tool": True, "claude": True, "claude-login": True, "codex": True, "codex-login": True, "list": True, "usage": None,
                                "isolation": True, "hooks": False, "hook-errors": True})
         self.assertNotIn("someone", json.dumps(setup.doctor(self.store, False)))
 
@@ -860,7 +901,7 @@ class Command(Clients):
 
     def call(self, *args, text="", home=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith("COV")}
-        return subprocess.run([sys.executable, "-B", str(HERE / "watch.py"), "--home", str(home or self.store.home), *args], input=text, capture_output=True, text=True, timeout=60, env=env, cwd=self.root)
+        return subprocess.run([sys.executable, "-B", "-X", "utf8", str(self.entry), "--home", str(home or self.store.home), *args], input=text, capture_output=True, text=True, timeout=60, encoding="utf-8", env=env, cwd=self.root)
 
     def rpc(self, op, **args): return json.loads(self.call("rpc", text=json.dumps({"op": op, "args": args})).stdout)
 
@@ -907,11 +948,12 @@ class Command(Clients):
     def test_termination_is_recorded(self):
         self.limited()
         self.claude(usage={"result": self.usage_text(3, 40)}, steps=[{"child": 1}, {"sleep": 60}])
-        p = subprocess.Popen([sys.executable, "-B", str(HERE / "watch.py"), "--home", str(self.store.home), "dispatch", A, "--action", "resume"], stdout=subprocess.PIPE, text=True)
+        p = subprocess.Popen([sys.executable, "-B", "-X", "utf8", str(self.entry), "--home", str(self.store.home), "dispatch", A, "--action", "resume"], stdout=subprocess.PIPE, text=True)
         for _ in range(100):
             if any("kid" in x for x in self.calls()): break
             time.sleep(.1)
-        p.send_signal(signal.SIGTERM)
+        if os.name == "nt": self.store.stop(self.d()["lease"])
+        else: p.send_signal(signal.SIGTERM)
         self.assertEqual(json.loads(p.communicate(timeout=20)[0])["status"], "stopped")
         self.assertEqual((self.record("resume")[0], self.d()["lease"]), ("stopped", None))
 

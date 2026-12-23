@@ -36,7 +36,7 @@ async function page(t) {
     await f.seen.panel.receive({seq: id, call, args});
     return f.seen.panel.out.find(m => m.reply === id);
   }
-  return {...f, root, other, known, requests, settings, send};
+  return {...f, root, other, known, requests, settings, send, view, host};
 }
 
 test('only workspaces, tracked projects and native selections are accepted as project roots', async t => {
@@ -187,4 +187,65 @@ test('a VS Code observer can assess a checkpoint with its bound gateway while a 
   await host.look();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(sent, [{args:{session:x.session, incident:'event', config},key:'fixture'}]);
+});
+
+function tracked(view, root) {
+  const session = '00000000-0000-4000-8000-000000000001';
+  view.now = 10000;
+  view.sessions.push({session, root, title: '[go](command:fixture)', goals: [], runs: [], presence: 'idle'});
+  return session;
+}
+
+test('imported automatic steps wait for consent, and a refusal cannot spin', async t => {
+  const {view, host, root, seen, send, answers} = await page(t);
+  const session = tracked(view, root);
+  view.ready.push({session, action: 'resume', goal: null});
+  let starts = 0;
+  t.mock.method(core, 'dispatch', (at, item, key, done) => { starts++; done(); });
+  await host.look();
+  await new Promise(resolve => setImmediate(resolve));
+  await host.look();
+  assert.equal(starts, 0);
+  assert.equal(seen.messages.filter(m => m.modal).length, 1);
+  answers.push('明白，开启');
+  assert.ok((await send('monitor', {session, goal: 'toy', on: true})).ok);
+  await host.look();
+  await host.look();
+  assert.equal(starts, 1);
+});
+
+test('retry failed notification claims, announce involuntary stops and escape title links', async t => {
+  const {view, host, root, seen} = await page(t);
+  const session = tracked(view, root);
+  const original = core.call, claims = [];
+  t.mock.method(core, 'call', async (at, op, args) => {
+    if (op !== 'ack') return original(at, op, args);
+    claims.push(args.key);
+    if (claims.length === 1) throw Error('temporary');
+    return true;
+  });
+  view.sessions[0].runs.push({id: 'one', action: 'resume', ts: view.now, status: 'stopped', reason: 'conflict'});
+  await host.look();
+  await new Promise(resolve => setTimeout(resolve, 25));
+  view.attention.push({session, code: 'blocked', key: 'two', step: 'resume', why: 'login'});
+  await host.look();
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.deepEqual(claims, ['one', 'one', 'two']);
+  const notices = seen.messages.filter(m => m.kind === 'warn');
+  assert.equal(notices.length, 2);
+  for (const {message} of notices) {
+    assert.match(message, /go/);
+    assert.doesNotMatch(message, /\]\s*\(/);
+  }
+});
+
+test('gateway status survives JSON key reordering', async t => {
+  const {view, host, state, send, seen} = await page(t);
+  const config = {...core.defaults, base: 'https://fixture.invalid'};
+  const sorted = Object.entries(config).sort(([a], [b]) => a.localeCompare(b));
+  state.set('gatewayTested', JSON.stringify(Object.fromEntries(sorted)));
+  view.judge = Object.fromEntries(sorted.reverse());
+  await host.look();
+  await send('ready');
+  assert.equal(seen.panel.out.filter(m => m.push === 'state').at(-1).value.gateway.tested, true);
 });

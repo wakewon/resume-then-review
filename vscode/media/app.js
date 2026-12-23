@@ -38,7 +38,9 @@ function morph(a, b) {
   for (const want of [...b.childNodes]) {
     let have = want.dataset?.key ? keyed.get(want.nodeName + want.dataset.key) : at && same(at, want) ? at : null;
     if (!have) { a.insertBefore(want, at); continue; }
-    if (have === at) at = at.nextSibling; else a.insertBefore(have, at);
+    if (have === at) at = at.nextSibling;
+    else if (a.moveBefore && have.isConnected) a.moveBefore(have, at);
+    else a.insertBefore(have, at);
     morph(have, want);
   }
   while (at) { const next = at.nextSibling; at.remove(); at = next; }
@@ -110,10 +112,23 @@ async function act(key, fn, done) {
     return undefined;
   } finally { S.busy.delete(key); draw(); }
 }
-const op = (key, name, args, done) => act(key, () => call(name, args), done);
+// A second setting change is intentional even if the first save is pending.
+const saves = new Map();
+function op(key, name, args, done) {
+  const send = () => act(key, () => call(name, args), done);
+  if (!['configure', 'rules', 'limits'].includes(name)) return send();
+  const next = (saves.get(key) || Promise.resolve()).then(send);
+  saves.set(key, next);
+  return next.finally(() => { if (saves.get(key) === next) saves.delete(key); });
+}
 
 let fading;
 function say(message, bad = false) {
+  if (dialog && bad) {
+    S.dialogError = message;
+    draw();
+    return;
+  }
   const box = $('notice');
   clearTimeout(fading);
   box.replaceChildren(h('span', null, message), h('button.icon', {type: 'button', onclick: () => box.hidePopover(), 'aria-label': '关闭提示'}, icon(ICON.close)));
@@ -319,6 +334,7 @@ function goalRow(x, g) {
 function sessionDetail(x) {
   const id = x.session, set = (name, value) => op('set' + id, 'configure', {session: id, options: {[name]: value}}, '已保存。');
   return h('div.detail', null,
+    x.cwd && x.cwd !== x.root && h('p.path', null, '会话目录 ', short(x.cwd)),
     x.checkpoint && h('p.quiet', null, T.checkpointText(x.checkpoint)),
     x.goals.map(g => goalDetail(x, g)),
     more('set' + id, '会话设置', () => optionFields(x, set, {title: true})),
@@ -336,21 +352,22 @@ function sessionDetail(x) {
 function goalDetail(x, g) {
   const key = x.session + g.id, set = changes => op('g' + key, 'rules', {session: x.session, goal: g.id, changes}, '已保存。'), left = g.deadline - view().now;
   if (g.review === 'none') return h('div.row', null, h('span', null, g.goal, ' 有效期到 ', T.clock(g.deadline)),
-    g.enabled && btn('延长到 7 天后', () => set({hours: 168}), {kind: 'plain', key: 'g' + key}));
+    g.enabled ? btn('延长到 7 天后', () => set({hours: 168}), {kind: 'plain', key: 'g' + key})
+      : btn('重新跟踪', () => op('x' + key, 'enroll', {session: x.session, root: x.root, goals: [specOf(g)], rules: {review: 'none', monitor: false}}, '已重新跟踪，请确认设置后开启监控。'), {kind: 'plain', key: 'x' + key}));
   return more('goal' + key, h('span', null, '目标 · ', g.title || g.id), () => [
     h('p.goaltext', null, g.goal),
-    h('ul.criteria', null, Object.entries(g.criteria).map(([k, c]) => h('li', {key: k}, c.description, c.path && h('button.path', {type: 'button', onclick: () => op('o' + k, 'open-file', {root: x.root, file: c.path})}, c.path), ruleText(c) && h('small', null, ruleText(c))))),
+    h('ul.criteria', null, Object.entries(g.criteria).map(([k, c]) => h('li', {key: k}, c.description, c.path && h('button.path', {type: 'button', onclick: () => op('o' + k, 'open-file', {root: x.root, file: c.path, session: x.session})}, c.path), ruleText(c) && h('small', null, ruleText(c))))),
     h('div.fields', null,
       field('审阅方式', choose(g.review, g.review === 'gui-queue' ? T.REVIEW : without(T.REVIEW, 'gui-queue'), review => set({review})), REVIEW_HELP[g.review]),
       field('完成后静默多久送审', choose(g.idle, withOwn(IDLE, g.idle, v => T.span(v)), v => set({idle: Number(v)})), '这段时间里会话有新活动就重新等待。'),
-      field('有效期', h('div.row', null, h('span.value', null, left > 0 ? `到 ${T.clock(g.deadline)}` : '已过期'), btn('从现在起 7 天', () => set({hours: 168}), {kind: 'plain', key: 'g' + key})))),
+      h('div.field', null, h('span', null, '有效期'), h('div.row', null, h('span.value', null, left > 0 ? `到 ${T.clock(g.deadline)}` : '已过期'), btn('从现在起 7 天', () => set({hours: 168}), {kind: 'plain', key: 'g' + key})))),
     check('等会话关闭后再送审', g.require_close, v => set({require_close: v})),
     check('允许完成时还有后台任务', g.allow_background, v => set({allow_background: v}), '例如一直开着的开发服务器。'),
     check('送审前先用网关模型预检', g.judge, v => set({judge: v}), S.host.gateway.saved ? '只用来拦下没有明确说完成的回复，不会代替审阅。' : '需要先在「设置与诊断」里配置网关。', !g.judge && !S.host.gateway.saved),
     h('div.row', null,
       btn('复制完成行', () => op('copy', 'copy', {value: g.marker}, '已复制。Claude 完成时要把这一行单独放在回复最后。'), {kind: 'second'}),
       btn('存入目标库', () => op('s' + key, 'goal-save', {root: x.root, spec: specOf(g)}, '已存入这个项目的目标库。'), {kind: 'second', key: 's' + key}),
-      g.candidate && !g.finished && btn('现在就送审', () => op('n' + key, 'retry', {session: x.session, goal: g.id}, '会重新送审。'), {kind: 'second', key: 'n' + key, title: '对同一个完成结果再审一次'}),
+      g.candidate && !g.candidate.suspended && !g.finished && g.enabled && !x.incident && !x.running && x.phase !== 'active' && btn('现在就送审', () => op('n' + key, 'retry', {session: x.session, goal: g.id}, '会重新送审。'), {kind: 'second', key: 'n' + key, title: '对同一个完成结果再审一次'}),
       h('span.grow'),
       !g.finished && g.enabled && btn('标为已完成', () => op('a' + key, 'accept', {session: x.session, goal: g.id}, '目标已结束。'), {kind: 'plain', key: 'a' + key}),
       g.enabled && !g.finished ? btn('停止跟踪', () => op('x' + key, 'disable', {session: x.session, goal: g.id}, '已停止跟踪这个目标。'), {kind: 'plain', key: 'x' + key})
@@ -375,7 +392,12 @@ function optionFields(o, set, {title} = {}) {
   ];
   return [
     h('div.fields', null,
-      title && field('名称', h('input', {value: o.title || '', maxlength: 80, placeholder: '会话 ' + o.session.slice(0, 8), onchange: e => set('title', e.target.value.trim() || null)})),
+      title && field('名称', h('input', {value: S.forms[o.session] ?? o.title ?? '', maxlength: 200, placeholder: '会话 ' + o.session.slice(0, 8),
+        oninput: e => { S.forms[o.session] = e.target.value; },
+        onchange: async e => {
+          const value = e.target.value;
+          if (await set('title', value.trim() || null) && S.forms[o.session] === value) delete S.forms[o.session];
+        }})),
       field('额度恢复后', choose(o.mode, T.MODE, v => set('mode', v)), MODE_HELP[o.mode]),
       o.mode === 'managed' && field('会话还开着时', choose(o.when_open, {notify: '提醒我', idle: '空闲时续写原会话', fork: '在副本里继续'}, v => set('when_open', v)), OPEN_HELP[o.when_open]),
       o.mode === 'managed' && field('后台续跑的权限', choose(o.permissions, T.PERMISSION, v => set('permissions', v)), PERMISSION_HELP[o.permissions])),
@@ -412,7 +434,7 @@ function openAdd(root) {
 }
 function pickRoot(root, keep) {
   const a = S.add;
-  if (a.root !== root) Object.assign(a, {sessions: null, picked: new Set(), goals: new Set(), skip: new Set(), code: null, fresh: 0, hooks: null, monitor: false});
+  if (a.root !== root) Object.assign(a, {sessions: null, sessionsError: null, picked: new Set(), goals: new Set(), skip: new Set(), code: null, fresh: 0, hooks: null, monitor: false});
   a.root = root;
   a.hooks = view().projects.find(p => p.root === root)?.hooks || a.hooks;
   loadSessions(keep);
@@ -422,7 +444,12 @@ function pickRoot(root, keep) {
 }
 function loadSessions() {
   const a = S.add, root = a.root;
-  return call('sessions', {root}).then(r => { if (a.root === root) { a.sessions = r.sessions; a.listed = r.listed; draw(); } }, e => { if (a.root === root) say(e.message, true); });
+  a.sessionsError = null;
+  return call('sessions', {root}).then(r => {
+    if (a.root === root) { a.sessions = r.sessions; a.listed = r.listed; draw(); }
+  }, e => {
+    if (a.root === root) { a.sessionsError = e.message; draw(); }
+  });
 }
 
 function add() {
@@ -432,7 +459,7 @@ function add() {
   const browse = () => act('folder', async () => pickRoot(await call('pick-folder')));
   if (!a.root) return h('section.box.hero', null, h('h1', null, '选择项目'), h('p', null, '选择会话所在的项目文件夹。'), btn('选择文件夹…', browse));
   const library = (S.lib?.root === a.root && S.lib.rows) || [], goals = library.filter(g => a.goals.has(g.spec.id));
-  const targets = [...a.picked].map(s => ({id: s, name: a.sessions?.find(y => y.session === s)?.title || '会话 ' + s.slice(0, 8), tracked: sessionOf(s)})).concat(Array.from({length: a.fresh}, (_, i) => ({id: 'new' + i, name: a.fresh > 1 ? `新会话 ${i + 1}` : '新会话', fresh: true})));
+  const targets = [...a.picked].map(s => ({id: s, cwd: a.sessions?.find(y => y.session === s)?.cwd, name: a.sessions?.find(y => y.session === s)?.title || '会话 ' + s.slice(0, 8), tracked: sessionOf(s)})).concat(Array.from({length: a.fresh}, (_, i) => ({id: 'new' + i, name: a.fresh > 1 ? `新会话 ${i + 1}` : '新会话', fresh: true})));
   const cell = (t, g) => !a.skip.has(t.id + '|' + g.spec.id) && !held(t, g);
   const held = (t, g) => t.tracked?.goals.some(y => y.id === g.spec.id && y.enabled && !y.finished && y.deadline > v.now);
   const plan = targets.map(t => ({t, list: goals.filter(g => cell(t, g))})).filter(x => x.list.length);
@@ -457,6 +484,7 @@ function add() {
 }
 
 function sessionPicker(a) {
+  if (a.sessionsError) return h('div.row', null, a.sessionsError, btn('刷新列表', () => act('sessions', loadSessions), {key: 'sessions'}));
   if (!a.sessions) return h('p.quiet', null, '正在读取会话…');
   const words = a.find.trim().toLowerCase(), rows = a.sessions.filter(x => !words || (x.title + x.session + x.cwd).toLowerCase().includes(words));
   const flip = (s, on) => { on ? a.picked.add(s) : a.picked.delete(s); draw(); };
@@ -474,9 +502,11 @@ function sessionPicker(a) {
       h('p', null, '复制一条识别消息，发到那个会话里，再回来点「查找」。'),
       h('div.row', null, btn('复制识别消息', () => act('code', async () => { a.code = await call('pick-code'); }, '已复制，请在目标会话里单独发送。'), {kind: 'second', key: 'code'}),
         btn('查找', () => act('code', async () => {
-          const hits = await call('picked', {code: a.code});
+          const root = a.root, hits = await call('picked', {root, code: a.code});
           if (!hits.length) throw new Error('还没有收到。请确认 Hook 已安装，而且消息发在这个项目的会话里。识别消息 30 分钟内有效。');
+          if (a.root !== root) return;
           await loadSessions();
+          if (a.root !== root || a.sessionsError) return;
           for (const x of hits) { a.picked.add(x.sid); if (!a.sessions.some(y => y.session === x.sid)) a.sessions.unshift({session: x.sid, cwd: x.cwd, last: x.ts, title: null, status: null}); }
         }, '找到了，已选中。'), {kind: 'second', key: 'code', disabled: !a.code}))]),
   ];
@@ -506,7 +536,7 @@ function reviewChecks({rules: r}) {
 
 async function submit(plan) {
   const a = S.add, o = a.options;
-  const items = plan.map(({t, list}) => ({op: 'enroll', args: {root: a.root, ...(t.fresh ? {} : {session: t.id}), goals: list.map(g => g.spec), rules: {...a.rules, gui_thread: a.rules.review === 'gui-queue' ? a.rules.gui_thread : null, monitor: a.monitor}, options: {...o, model: o.model || null}}}));
+  const items = plan.map(({t, list}) => ({op: 'enroll', args: {root: a.root, ...(t.fresh ? {} : {session: t.id, expected_cwd: t.cwd}), goals: list.map(g => g.spec), rules: {...a.rules, gui_thread: a.rules.review === 'gui-queue' ? a.rules.gui_thread : null, monitor: a.monitor}, options: {...o, model: o.model || null}}}));
   await act('enroll', async () => {
     const known = new Set(view().sessions.map(x => x.session));
     const failed = await call('batch', {items}), bad = new Set(failed.map(f => f.i));
@@ -524,10 +554,12 @@ async function submit(plan) {
 
 // ------------------------------------------------ 目标库
 
+const libraries = new Map();
 function loadGoals(root) {
   const v = view(), first = root || S.lib?.root || S.host.folders[0]?.root || v?.projects[0]?.root;
   if (!first) { S.lib = {root: null, rows: []}; return; }
-  if (S.lib?.root !== first) S.lib = {root: first, rows: null, draft: null};
+  if (!libraries.has(first)) libraries.set(first, {root: first, rows: null, draft: null});
+  S.lib = libraries.get(first);
   call('goals', {root: first}).then(rows => { if (S.lib.root === first) { S.lib.rows = rows; draw(); } }, e => say(e.message, true));
 }
 
@@ -581,8 +613,10 @@ function goalEditor() {
   const save = () => act('save', async () => {
     const spec = draftSpec(d);
     await call('goal-save', {root, spec, replace: d.replace});
-    S.lib.draft = null;
-    if (S.tab === 'add') S.add.goals.add(spec.id);
+    const lib = libraries.get(root);
+    if (lib?.draft === d) lib.draft = null;
+    if (S.lib !== lib) return;
+    if (S.tab === 'add' && S.add.root === root) S.add.goals.add(spec.id);
     loadGoals(root);
   }, '目标已保存。');
   return h('div.editor', null,
@@ -615,7 +649,7 @@ const runDoctor = () => act('doctor', async () => { S.doctor = await call('docto
 
 function settings() {
   const v = view(), g = S.gateway ||= {...S.host.gateway.config}, gw = S.host.gateway;
-  const changed = JSON.stringify(g) !== JSON.stringify(gw.config), type = k => e => { g[k] = k === 'max_tokens' ? Number(e.target.value) : e.target.value; draw(); };
+  const changed = Object.keys({...g, ...gw.config}).some(k => g[k] !== gw.config[k]), type = k => e => { g[k] = k === 'max_tokens' ? Number(e.target.value) : e.target.value; draw(); };
   return [
     h('section.box', null, h('div.row.spread', null, h('h2', null, '运行检查'), btn(S.busy.has('doctor') ? '正在检查…' : '重新检查', runDoctor, {kind: 'second', key: 'doctor'})),
       S.doctor ? h('ul.checks', null, S.doctor.map((c, i) => {
@@ -635,7 +669,7 @@ function settings() {
       h('div.row', null, btn(S.busy.has('gateway') ? '正在测试…' : '保存并测试', () => op('gateway', 'gateway-test', {config: g}, '测试通过。可以在目标的规则里开启预检。'), {key: 'gateway'}), btn('只保存', () => op('gateway', 'gateway-save', {config: g}, '已保存。'), {kind: 'second', key: 'gateway', disabled: !changed}),
         gw.stored && btn('更换密钥', () => op('gateway', 'gateway-test', {config: g, renew: true}, '测试通过。'), {kind: 'plain', key: 'gateway'}), gw.stored && btn('清除密钥', () => op('gateway', 'gateway-forget', {}, '密钥已清除。'), {kind: 'plain.danger', key: 'gateway'}))),
     h('section.box', null, h('h2', null, '项目'), v.projects.length ? h('ul.checks', null, v.projects.map(p => {
-      const busy = v.sessions.some(x => x.root === p.root && x.enabled);
+      const busy = v.sessions.some(x => x.root === p.root);
       return h('li', {key: p.root}, dot(p.hooks.state === 'ok' ? 'ok' : 'off'), h('div', null, h('b', null, p.name), h('span', null, `${short(p.root)} · Hook ${T.HOOKS[p.hooks.state]}`)),
         p.hooks.state !== 'gone' && (p.hooks.state === 'ok' ? btn('移除 Hook', () => openHooks(p.root, true), {kind: 'plain'}) : btn('查看并安装', () => openHooks(p.root), {kind: 'plain'})), !busy && btn('移出列表', () => op('drop' + p.root, 'project-drop', {root: p.root}, '已移出列表，项目文件没有变化。'), {kind: 'plain', key: 'drop' + p.root}));
     })) : h('p.quiet', null, '还没有项目。')),
@@ -649,8 +683,9 @@ function settings() {
 let dialog = null;                                   // a function returning the content, or null
 function drawDialog() {
   const box = $('dialog');
-  if (!dialog) { if (box.open) box.close(); return; }
-  morph(box, h('dialog', {id: 'dialog', open: box.open, onclose: () => { dialog = null; }}, dialog()));
+  if (!dialog) { S.dialogError = null; if (box.open) box.close(); return; }
+  morph(box, h('dialog', {id: 'dialog', open: box.open, onclose: () => { dialog = null; S.dialogError = null; }}, dialog(),
+    S.dialogError && h('div.row.note', {role: 'alert'}, S.dialogError, btn('关闭提示', () => { S.dialogError = null; draw(); }, {kind: 'plain'}))));
   if (!box.open) box.showModal();
 }
 const shut = () => { dialog = null; draw(); };

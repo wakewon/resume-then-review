@@ -15,10 +15,12 @@ async function run() {
     await page.evaluate(() => {
       const title = '<img src=x onerror=alert(1)>';
       window.errors = [];
+      window.edits = [];
       window.appFrames = 0;
       const frame = window.requestAnimationFrame.bind(window);
       window.requestAnimationFrame = cb => { window.appFrames++; return frame(cb); };
       window.acquireVsCodeApi = () => ({postMessage({call, args, seq}) {
+        if (call === 'configure') window.edits.push(args.options);
         if (call === 'page-error') return window.errors.push(args.message);
         const value = {sessions: {listed: true, sessions: [{title, session: 'abc', status: 'idle'}]},
           goals: [{spec: {id: 'toy', title, goal: title, criteria: {one: {description: title}}, review_files: []}}],
@@ -53,8 +55,34 @@ async function run() {
       morph(select, choose('b', {a: 'A', b: 'B'}, () => {}));
       return [select.value, select.options.length];
     }), ['b', 2]);
+    assert.deepEqual(await page.evaluate(async () => {
+      await Promise.all(['mode', 'model'].map(name => op('setabc', 'configure', {options: {[name]: name}})));
+      return window.edits;
+    }), [{mode: 'mode'}, {model: 'model'}]);
+    assert.equal(await page.evaluate(() => {
+      loadGoals('/a');
+      editGoal();
+      S.lib.draft.title = 'unsaved';
+      loadGoals('/b');
+      if (S.lib.draft) throw Error('draft crossed projects');
+      loadGoals('/a');
+      return S.lib.draft.title;
+    }), 'unsaved');
+    await page.evaluate(() => {
+      S.add.sessionsError = 'temporary failure';
+      draw();
+    });
+    await page.getByRole('button', {name: '刷新列表'}).click();
+    await page.getByText('temporary failure').waitFor({state: 'hidden'});
+    await page.evaluate(() => {
+      dialog = () => [h('h2', null, 'example')];
+      say('retry', true);
+    });
+    await page.locator('dialog').getByRole('button', {name: '关闭提示'}).click();
+    await page.getByRole('alert').waitFor({state: 'hidden'});
+    assert.ok(await page.locator('dialog').isVisible());
     assert.deepEqual([...errors, ...await page.evaluate(() => window.errors)], []);
-    console.log('page test passed: deferred navigation, editing, details, options, plain text and opt-in');
+    console.log('page test passed: deferred navigation, editing, details, options, plain text, opt-in, queued saves, drafts, retry and dialogs');
   } finally { await browser.close(); }
 }
 run().catch(e => { console.error(e); process.exitCode = 1; });

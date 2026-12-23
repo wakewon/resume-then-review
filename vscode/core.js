@@ -76,7 +76,7 @@ function dispatch(at, item, key, done, config) {
   // The CLI will reject the key if another window changed the saved gateway in the meantime.
   if (key && !config) throw new Error('网关配置已变化，请刷新后重试。');
   const child = spawn(at.python, argv(at, 'dispatch', item.session, '--action', item.action, ...(item.goal ? ['--goal', item.goal] : [])),
-    {cwd: home, env: environment(process.env, key, config), detached: true, stdio: 'ignore', windowsHide: true});
+    {cwd: home, env: environment(process.env, key, config), detached: !win, stdio: 'ignore', windowsHide: true});
   child.once('error', done);
   child.once('exit', done);
   child.unref();
@@ -105,12 +105,22 @@ async function findPython(old) {
 }
 text.PROBLEM['python-missing'] = '需要 Python 3.10 或更新，没有找到。安装 Python 后再试。';
 
+function installResult(out) {
+  for (const line of out.trim().split(/\r?\n/).reverse()) {
+    try {
+      const data = JSON.parse(line);
+      if (['version', 'python', 'tool', 'home', 'starter'].every(k => typeof data?.[k] === 'string')) return data;
+    } catch { /* a diagnostic line */ }
+  }
+  throw new Error('安装程序没有返回完整的安装信息，请查看日志。');
+}
+
 async function install(folder, prefix, old) {
   const python = await findPython(old);
   return new Promise((resolve, reject) => execFile(python, [...pythonFlags, path.join(folder, 'install.py'), '--prefix', prefix.replace(/^~(?=$|[\\/])/, home)],
     {cwd: home, env: environment(process.env), timeout: 120000, windowsHide: true}, (err, out, stderr) => {
       if (err) return reject(new Error('安装没有完成：' + (stderr.trim().split('\n').pop() || err.message).replace(/^install: /, '').slice(0, 300)));
-      resolve(JSON.parse(out));
+      try { resolve(installResult(out)); } catch (e) { reject(e); }
     }));
 }
 
@@ -148,4 +158,4 @@ function reworkPrompt(goal, detail) {
     + `全部满足后，在回复最后单独一行给出：\n${goal.marker}`;
 }
 
-module.exports = {Refusal, installation, newer, environment, call, dispatch, findPython, install, argv, settings, endpoint, scope, upgraded, defaults, secretName, validId, inside, claudeLink, reworkPrompt, home, stateHome};
+module.exports = {installResult, fold, Refusal, installation, newer, environment, call, dispatch, findPython, install, argv, settings, endpoint, scope, upgraded, defaults, secretName, validId, inside, claudeLink, reworkPrompt, home, stateHome};

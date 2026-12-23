@@ -93,3 +93,9 @@ test('a missing or broken command line part gives a clear message', async () => 
   await assert.rejects(core.call({python: '/nonexistent/python', tool: 'x', home: '/tmp'}, 'overview'), {code: 'no-python'});
   await assert.rejects(core.call({python: process.execPath, tool: 'x', home: '/tmp'}, 'overview'), {code: 'no-answer'});
 });
+
+test('installer accepts a diagnostic line and rejects incomplete output', () => {
+  const info = {version: '1', python: 'p', tool: 'tool', home: 'state', starter: 'start'};
+  assert.deepEqual(core.installResult('diagnostic\r\n' + JSON.stringify(info) + '\nfinished'), info);
+  assert.throws(() => core.installResult('{"version":"1"}\nwarning'), /安装/);
+});

@@ -55,7 +55,8 @@ class ConcurrentDispatch(Clients):
     def test_idle_launch_requires_installed_hooks_and_keeps_id(self):
         self.idle()
         self.claude(agents=[self.live], steps=[OK])
-        self.assertEqual(run.dispatch(self.store, A, "resume", automatic=True)["code"], "open")
+        self.assertEqual(run.dispatch(self.store, A, "resume", automatic=True)["code"], "hooks-required")
+        self.assertFalse(run.overview(self.store, self.agents)["ready"])
         import watch_setup
         watch_setup.hooks_apply(self.root, self.store.home)
         outcome = run.dispatch(self.store, A, "resume", automatic=True)

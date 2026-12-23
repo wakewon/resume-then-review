@@ -26,10 +26,12 @@ def graceful():
 
 # ---------------------------------------------------------------- JSON interface
 
-def enroll(store, root, goals, session=None, rules=None, options=None):
+def enroll(store, root, goals, session=None, rules=None, options=None, expected_cwd=None):
     """Track goals for a chosen session, or reserve an id for a new managed one."""
-    live = run.agents() or {} if session else {}
-    return store.enroll(session or str(uuid.uuid4()), root, goals, rules, options, active=live.get(session, {}).get("status") == "busy")
+    row = (run.agents() or {}).get(session, {}) if session else {}
+    if row.get("duplicate"): raise Problem("busy", "several clients have this session open")
+    return store.enroll(session or str(uuid.uuid4()), root, goals, rules, options, active=row.get("status") == "busy",
+                        cwd=row.get("cwd"), expected_cwd=expected_cwd)
 
 
 def judge_save(store, config=None):
@@ -60,7 +62,7 @@ def checkpoint_check(store, config):
 def usage_now(store):
     usage = store.meta("usage") or {}
     if store.clock() < (usage.get("tried") or 0) + 30: raise Problem("too-soon", "the last reading is less than 30 seconds old")
-    run.read_usage(store)
+    if run.read_usage(store) is None: raise Problem(store.meta("usage").get("error") or "usage-failed", "cannot read plan usage")
     return store.meta("usage")
 
 
@@ -95,7 +97,7 @@ OPS = {
     "project-add": lambda st, root, name=None: st.add_project(root, name), "project-drop": lambda st, root: st.drop_project(root),
     "hooks-state": lambda st, root: setup.hooks_state(root, st.home), "hooks-plan": lambda st, root, remove=False: setup.hooks_plan(root, st.home, remove),
     "hooks-apply": lambda st, root, expect, remove=False: setup.hooks_apply(root, st.home, remove, expect),
-    "picked": lambda st, code: st.picked(code), "limits": lambda st, changes=None: st.limits(**(changes or {})), "usage": usage_now,
+    "picked": lambda st, code, root: [x for x in st.picked(code) if setup.same_project(x["cwd"], root)], "limits": lambda st, changes=None: st.limits(**(changes or {})), "usage": usage_now,
     "judge-save": judge_save, "judge-check": judge_check, "doctor": setup.doctor, "purge": setup.purge,
 }
 
@@ -135,7 +137,7 @@ def print_status(view, only=None):
     for x in view["sessions"]:
         if only not in (None, x["session"]): continue
         flags = [x["mode"], x["presence"]] + (["tracking off"] if not x["enabled"] else []) + (["run in progress"] if x["running"] else [])
-        print(f"\n{x['session']}  {x['title'] or ''}\n  {x['root']}  [{', '.join(flags)}]")
+        print(f"\n{x['session']}  {x['title'] or ''}\n  {x['cwd']}  [{', '.join(flags)}]")
         if x["needs"] == "permission review":
             run = next(r for r in x["runs"] if r["action"] == "resume")
             print("  pending  review denied permissions for " + ", ".join(run["denied"]))
@@ -227,6 +229,9 @@ def parser():
     x.add_argument("--headless", action="store_true")
     x.add_argument("--prompt")
     x.add_argument("--confirm-only-owner", action="store_true")
+    x = command("unlock", "release a stale lease or action only after verifying its processes have exited", True)
+    x.add_argument("token", help="exact running or action ID from status --json")
+    x.add_argument("--confirm-exited", required=True, action="store_true")
     command("stop", "end a running step").add_argument("action")
     command("usage", "read plan usage from Claude Code now")
     command("limits", "show or change limits").add_argument("change", nargs="*", metavar="NAME=NUMBER")
@@ -275,17 +280,17 @@ def main(argv=None):
         live = run.agents()
         if live is None: raise Problem("no-list", "check the official session list first")
         row = live.get(core.sid(a.session))
-        if row and not setup.same_project(row["cwd"], a.workspace.resolve()):
+        if row and (row["duplicate"] or not setup.same_project(row["cwd"], a.workspace.resolve())):
             raise Problem("other-project", "session is open in another project")
         if a.limit_notice and not a.last_active: raise Problem("bad-time", "include the time of the official notice")
         existing = {"open": bool(row), "at": core.timestamp(a.last_active) if a.last_active else st.clock(), "notice": a.limit_notice}
         emit(st.enroll(a.session, a.workspace, [core.LIMIT_GOAL], {"review": "none", "monitor": a.monitor},
                        dict(mode=a.mode, checkpoint_score=a.checkpoint_score, permissions=a.permissions, external=a.all_external_jobs_tracked, when_open=a.when_open,
-                            title=a.title or (row or {}).get("name"), announce=False, wrapup=False),
-                       active=bool(row and (row["status"] != "idle" or row["waitingFor"])), existing=existing))
+                            title=a.title or ((row or {}).get("name") or "")[:200] or None, announce=False, wrapup=False),
+                       active=bool(row and (row["status"] != "idle" or row["waitingFor"])), existing=existing, cwd=row and row["cwd"]))
     elif a.cmd == "enroll":
         if a.review == "gui-queue" and not a.confirm_gui_review_readonly: raise Problem("bad-rule", "configure the dedicated GUI reviewer as read-only, then explicitly confirm")
-        emit(st.enroll(a.session, a.workspace, [core.load_goal(g) for g in a.goal],
+        emit(enroll(st, a.workspace, [core.load_goal(g) for g in a.goal], a.session,
                        dict(review=a.review, gui_thread=a.gui_thread, idle=a.idle_seconds, hours=a.max_hours, require_close=a.require_close, monitor=a.monitor),
                        dict(mode=a.mode, checkpoint_score=a.checkpoint_score, permissions=a.permissions, when_open=a.when_open, model=a.claude_model, max_turns=a.max_turns,
                             external=a.all_external_jobs_tracked, announce=not a.no_announce)))
@@ -306,6 +311,7 @@ def main(argv=None):
     elif a.cmd == "accept": emit(st.accept(a.session, a.goal))
     elif a.cmd == "retry": emit(st.retry(a.session, a.goal))
     elif a.cmd == "forget": emit(setup.forget_session(st, a.session))
+    elif a.cmd == "unlock": emit(st.unlock(a.session, a.token))
     elif a.cmd == "stop": emit(st.stop(a.action))
     elif a.cmd == "usage": emit(usage_now(st))
     elif a.cmd == "limits":

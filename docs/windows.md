@@ -2,6 +2,8 @@
 
 在要运行 Claude Code 的 Windows 电脑上安装 Git、Python 3.10 或更新版本和 VS Code。打开 PowerShell，确认能运行 `git`、`py -3` 或 `python`、`code`。使用普通用户账户，在虚拟环境外操作。
 
+以下命令只对本次启动的 PowerShell 进程指定执行策略，不修改用户或系统的持久设置。请先核对脚本来源和内容，并遵守组织的组策略。
+
 更新后如需原进程优先续写，请用安装好的 CLI 执行 `session-watch mod-install`，并在新会话核对 `rtr-resume@skills-dir` 的加载状态。既有会话空闲时可用 `/reload-plugins`。用隔离脚本的 `--live --monitor` 模式检查 PID 匹配及提交回执，这会消耗真实模型额度。详见[原会话如何继续](local-resume.md)。不要使用已有研究会话做模拟测试。
 
 ## 已有旧克隆，第一次更新
@@ -26,7 +28,7 @@
     if ($LASTEXITCODE -ne 0) { throw 'Switch failed.' }
     git merge --ff-only --no-overwrite-ignore $tip
     if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD) -ne $tip) { throw 'Resolve local commits first.' }
-    & .\scripts\install-dev.ps1 -Remote $remote
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-dev.ps1 -Remote $remote
 }
 ```
 
@@ -36,12 +38,23 @@
 
 ```powershell
 Set-Location -LiteralPath (Join-Path $HOME 'Documents\Dev\resume-then-review') -ErrorAction Stop
-.\scripts\install-dev.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-dev.ps1
 ```
 
 每次安装都会重新获取远端的 `wip/0.5.0`，只接受快进更新。遇到未提交的本地改动、未跟踪文件或本地分支中独有的提交，先自行处理再更新。脚本不会清理工作区、强制重置分支或推送。安装成功时会打印扩展版本和完整的提交 ID。即使版本号相同，也会从核对过的提交重新构建 VSIX 并重装。
 
 命令行默认安装在 `$HOME\.local`。如果 VS Code 设置了其他 `sessionWatch.prefix`，请给脚本加上相同的 `-Prefix`。更新时，原程序备份在该目录下的 `share\session-watch\backup-*`，沿用原状态目录。
+
+## 升级 Hook 和验证
+
+0.5.1 的 Windows Hook 通过 [Claude Code 的 command 与 args](https://code.claude.com/docs/en/hooks) 直接执行 Python，标准输入保留原始 UTF-8 JSON。安装脚本会先用临时目录测试管道。旧的 PowerShell Hook 需要在每个项目的「设置与诊断」里预览并更新一次，然后在新会话核对事件。错误记录在状态目录的 hook-errors.log 中。
+
+在仓库根目录可用以下命令运行隔离测试。Node 测试需安装 Node.js 和 npm。Python 没有时区库时，带地名的客户端本地时间按本机时区解析，请确认系统时区正确。需要跨时区解析时，将 tzdata 安装到启动该工具的 Python 环境中，用户级包在隔离启动时不可见。
+
+```powershell
+py -3 -X utf8 -m unittest
+npm.cmd --prefix vscode test
+```
 
 ## 验证和启用
 

@@ -1,5 +1,6 @@
 """Real polling loops and loopback gateway; clients, state and clock are isolated."""
 import datetime
+import os
 import shutil
 import subprocess
 import sys
@@ -30,7 +31,8 @@ class AutomaticCheckpoint(test_run.Clients):
         popen = subprocess.Popen
         def stub(args, *a, **kw):
             if args[0] == "fixture-claude":
-                args = [sys.executable, str(self.bin / "claude"), *args[1:]]
+                args = [sys.executable, "-X", "utf8", str(self.bin / "claude"), *args[1:]]
+            elif args[0] == "/bin/ps" or os.path.basename(args[0]).lower() in ("git.exe", "taskkill.exe"): pass
             elif args[0] == "git" and git:
                 args = [git, *args[1:]]
             else:
@@ -72,6 +74,8 @@ class AutomaticCheckpoint(test_run.Clients):
                     self.assertTrue(i["checkpoint"]["full"])
                     self.assertFalse(done.is_set())
                     self.assertEqual(self.d()["resumes"], 0)
+                    # Simulate ongoing monitoring, not a 25-minute sleep.
+                    self.store.put("last_poll", time.time() - 10)
                     self.now = time.time()
                     self.claude(agents=[client], usage={"result":self.usage_text(8,45)}, steps=[test_run.OK])
                     self.assertTrue(done.wait(15))

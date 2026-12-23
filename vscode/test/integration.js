@@ -16,7 +16,7 @@ async function until(what, check, ms = 20000) {
 const tabs = () => vscode.window.tabGroups.all.flatMap(g => g.tabs).filter(t => t.label === NAME);
 
 async function run() {
-  const root = fs.realpathSync(vscode.workspace.workspaceFolders[0].uri.fsPath), {commands} = vscode;
+  const root = fs.realpathSync.native(vscode.workspace.workspaceFolders[0].uri.fsPath), {commands} = vscode;
   const ext = vscode.extensions.getExtension('session-watch-local.session-watch');
   assert.ok(ext, 'the extension is not loaded');
   const host = await ext.activate();

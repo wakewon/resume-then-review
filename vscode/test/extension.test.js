@@ -18,7 +18,8 @@ const SETUP = `
 import json, os, pathlib, sys
 sys.path.insert(0, sys.argv[1]); import test_run as t
 b = pathlib.Path(sys.argv[2]); b.mkdir()
-for name, code in (("claude", t.CLAUDE), ("codex", t.CODEX)): (b / name).write_text(f"#!{sys.executable}\\n{code}"); (b / name).chmod(0o755)
+prelude = t.fixtures(b)
+if os.name == "nt": (b / "prelude.py").write_text(prelude, encoding="utf-8")
 (b / "claude.json").write_text(json.dumps({"tool": sys.argv[3] + "/share/session-watch/watch.py", "home": sys.argv[4], "steps": [t.OK]}))
 (b / "codex.json").write_text(json.dumps({"verdict": t.verdict("rework", "line 3 is wrong")}))
 `;
@@ -42,18 +43,7 @@ async function world(t, {install = true} = {}) {
   if (win && install) {
     // Windows cannot execute the shebang fixtures. Adapt only the disposable
     // copy, keeping client resolution independent of any real installation.
-    fs.appendFileSync(path.join(w.prefix, 'share/session-watch/watch_run.py'), `
-import sys
-_fixture_bin = P(__file__).resolve().parents[3] / 'bin'
-def locate(name):
-    return str(_fixture_bin / name)
-_real_popen = subprocess.Popen
-def _fixture_popen(args, *a, **kw):
-    if args[0] in (locate("claude"), locate("codex")):
-        args = [sys.executable, "-X", "utf8", *args]
-    return _real_popen(args, *a, **kw)
-subprocess.Popen = _fixture_popen
-`);
+    fs.appendFileSync(path.join(w.prefix, 'share/session-watch/watch_run.py'), fs.readFileSync(path.join(w.bin, 'prelude.py')));
   }
   w.window = async (more = {}) => {
     const fake = make({extensionPath, folders: [w.root], settings: {prefix: w.prefix}, name: 'one', ...more});

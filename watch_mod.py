@@ -23,7 +23,7 @@ def install(store, directory=None):
     hook = plugin / "hooks/hooks.json"
     entry = plugin / "hooks/register.js"
     marker = plugin / ".claude-plugin/session-watch.json"
-    if any(f.is_symlink() for f in (plugin, marker.parent, hook.parent, marker, config, entry, hook)):
+    if any(core.is_link(f) for f in (plugin, marker.parent, hook.parent, marker, config, entry, hook)):
         raise core.Problem("settings-link", "not installing over a link", file=str(plugin))
     files = {config: core.j({"name": NAME, "version": core.VERSION, "description": "Continue an opted-in idle session after verified quota recovery",
                              "author": {"name": core.NAME}}),
@@ -72,11 +72,11 @@ def receive(store, method, session, token):
     import watch_run as run, watch_setup as setup
     v, d = store.get(s)
     if not d.get("incident") or not store.meta("mod"): return {}
-    if setup.hooks_state(d["root"], store.home)["state"] != "ok": return {}
+    if setup.hooks_state(core.working_dir(d), store.home)["state"] != "ok": return {}
     live = run.agents()
     store.reap(live)
     q = core.Claim(token, s, None, "resume", "mod", v, d["incident"]["id"], d)
     if not store.begin(q, live, require_listing=True, mod_pid=pid): return {}
     marker = "[rtr-" + token + "]"
     return {"text": run.resume_prompt(d, d["incident"]) + "\n" + marker, "marker": marker, "limit": d["max_turns"],
-            "root": d["root"], "until": int((store.clock() + 3) * 1000)}
+            "root": core.working_dir(d), "until": int((store.clock() + 3) * 1000)}

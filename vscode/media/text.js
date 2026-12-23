@@ -57,11 +57,12 @@
     'bad-option': d => ({model: '模型名称无效。', max_turns: '轮数应为 1 到 200。', name: '名称最长 80 个字。'})[d.field] || '选项无效。',
     'bad-limit': '数值超出允许范围。', 'bad-job': '作业名称无效，或者状态不对。', 'bad-request': '界面与命令行部分的版本对不上，请更新。',
     'newer-state': '状态库由更新的版本写入，请更新扩展。', database: '状态库暂时打不开，请稍后再试。', internal: '内部错误，请到「设置与诊断」查看。', gateway: (d, text) => gatewayText(text),
-    'permission-denied': '有操作未获权限，需人工核对。', untracked: '这个会话没有登记。', 'no-folder': '项目文件夹不存在。', 'project-busy': '请先停止跟踪这个项目里的会话。', 'other-project': '这个会话已经登记在另一个项目里。', moved: '这个会话已在副本中继续，请管理副本。',
+    'permission-denied': '有操作未获权限，需人工核对。', untracked: '这个会话没有登记。', 'no-folder': '项目文件夹不存在。', 'project-busy': '请先删除这个项目下保留的会话记录。', 'other-project': '会话的工作目录与所选项目或已有记录不符，请刷新列表后核对。', moved: '这个会话已在副本中继续，请管理副本。',
     disabled: '已停止跟踪。', finished: '这个目标已经通过审阅。', deadline: '有效期已过，请先延长。', external: '请先确认没有外部作业，或者都已登记。', owner: '自动续跑还占用着这个会话。',
     'no-incident': '当前没有等待恢复的额度上限。', marker: '还没有可以送审的完成结果。', busy: '会话还在工作，请等它空闲。', changed: '完成之后文件又变了，请让 Claude 重新给出完成行。', claimed: '另一个窗口已经在处理。',
     'not-running': '这一步已经结束。', 'not-managed': '这个会话没有开启自动续跑。', open: '会话还在别处打开着。', quota: '额度还没恢复。',
     'no-claude': '找不到 Claude Code 命令行程序 claude。', 'no-codex': '找不到 Codex 命令行程序 codex。', login: d => (d.client === 'codex' ? 'Codex' : 'Claude Code') + ' 还没有登录。', 'run-login': 'Claude Code 在后台运行时没有可用的登录。请在终端运行 claude 确认登录；登录正常的话，可能是新版本的后台模式不再使用订阅登录', paid: '套餐额度又用完了，再继续会用到付费额度，所以先停下，等重置后再继续',
+    'hooks-required': '请先安装或更新项目 Hook。', 'client-closed': '原客户端已关闭，请核对会话进度。', conflict: '检测到其他客户端接管，请核对进度。',
     'old-claude': 'Claude Code 版本过旧，需要 2.1.335 或更新。请先在终端运行 claude update。',
     'client-timeout': '官方程序没有及时响应。', 'client-start': '官方程序启动失败。', 'client-failed': 'Claude Code 异常退出。', 'no-list': 'Claude Code 没有返回会话列表。',
     'usage-failed': '没有读到额度。', 'usage-model-call': '这个版本的 Claude Code 读额度会消耗额度，已停用读取。', 'usage-format': '额度报告的格式变了，暂时识别不了。', 'too-soon': '刚刚读过，请 30 秒后再试。',
@@ -131,11 +132,11 @@
     if (!g.monitor && code === 'quota') return '监控已暂停，不会自动继续';
     if (!g.monitor && ['ready', 'close', 'quiet', 'idle-unknown', 'again', 'budget', 'running', 'cooldown'].includes(code)) return '已完成，监控已暂停，不会送审';
     switch (code) {
-      case 'tracking': return !g.monitor ? '监控已暂停' : x.needs ? '等待你处理，不会续跑' : x.presence === 'busy' ? '工作中，不会重复启动' : '未收到额度中断，不会续跑';
+      case 'tracking': return x.resume_problem ? '上次续跑已中断，' + problem(x.resume_problem) : !g.monitor ? '监控已暂停' : x.needs ? '等待你处理，不会续跑' : x.presence === 'busy' ? '工作中，不会重复启动' : '未收到额度中断，不会续跑';
       case 'ready': return '已完成，马上送审';
       case 'marker': return openText(g, x);
       case 'quota': return x.resume.code === 'native' ? '已检测到继续，不会重复启动' : x.mode === 'observe' ? '额度恢复后只提醒' : '等待额度和会话状态确认';
-      case 'suspended': return '完成之后会话又有新活动，等新的完成行或由你确认';
+      case 'suspended': return g.note?.code === 'changed' ? '文件已变化，需要新的完成行' : '完成结果待核对，等新的完成行或由你确认';
       case 'close': return '已完成，等会话关闭后送审';
       case 'quiet': return `已完成，到 ${until} 没有新活动就送审`;
       case 'busy': return '会话还在工作，等它停下来';
@@ -151,6 +152,7 @@
       case 'external': return '等你确认外部作业的情况';
       case 'jobs': return '等外部作业结束：' + x.jobs.join('、');
       case 'deadline': return '有效期已过';
+      case 'session-folder': return '会话目录与登记的项目不符，请核对目录';
       case 'conflict': return '自动续跑时另一个窗口也用了这个会话，已暂停';
       case 'clock': return '系统时间倒退了，等它恢复正常';
       case 'disabled': case 'untracked': return '已停止跟踪';
@@ -182,6 +184,7 @@
     const what = (i.cause === 'reported' || x.checkpoint) && !i.reset_at ? '回复提到额度中断，工作未完成' : i.kind === 'transient' ? '遇到临时限流' : i.cause === 'wrapup' ? `${windowName(i.kind)}快用完，已先收尾` : `${windowName(i.kind)}用完`;
     const reset = i.reset_at && i.kind !== 'transient' ? (i.reset_at > now ? `，${clock(i.reset_at, now)} 重置` : i.confirmed ? '，已确认恢复' : '，重置时间已到，尚未确认') : '';
     const say = {
+      'session-folder': '，会话目录与登记的项目不符，已暂停续跑',
       checkpoint: '，阶段总结或官方额度证据不足，暂停续跑',
       tracking: '，仅监控额度，不送审',
       open: '，会话还开着，请在原窗口继续', observe: '，恢复后提醒你', 'native-off': '，Claude Code 已停止等待', 'no-reset': '，还没有可靠的重置时间', 'goals-done': '，目标都已完成，不需要继续',
@@ -202,10 +205,10 @@
     if (r.action === 'resume') {
       const base = {submitted: '原进程已接收续跑并结束本轮，任务进展待核实', claimed: '准备自动续跑', dispatching: r.how === 'mod' ? '正在原进程续跑' : '正在自动续跑', recovered: r.denied?.length ? '后台运行遇到权限拒绝，请核对权限' : '本次自动续跑已结束', partial: '自动续跑中途停下', failed: '自动续跑没有成功', stopped: '自动续跑已停止', uncertain: '自动续跑结果不明'}[r.status] || r.status;
       const notice = r.how === 'idle' ? (r.status === 'dispatching' ? '，请勿在原窗口发消息' : r.status === 'recovered' ? '，重新打开原会话查看进展' : '') : '';
-      return base + notice + (reason && r.status !== 'stopped' ? '：' + reason : '') + (r.denied?.length ? `（没有权限而跳过：${r.denied.join('、')}）` : '');
+      return base + notice + (reason && r.reason !== 'stopped' ? '：' + reason : '') + (r.denied?.length ? `（没有权限而跳过：${r.denied.join('、')}）` : '');
     }
     const base = {claimed: '准备审阅', dispatching: '正在审阅', reviewed: '审阅结论：' + VERDICT[r.verdict], failed: '审阅失败', hold: '没有送审', stopped: '审阅已停止', uncertain: '审阅结果不明', handoff_ready: '审阅包已备好', queued_unverified: '已排入 Codex 会话，请到 Codex 确认'}[r.status] || r.status;
-    return base + (reason && r.status !== 'stopped' ? '：' + reason : '');
+    return base + (reason && r.reason !== 'stopped' ? '：' + reason : '');
   }
 
   // ------------------------------------------------ what waits for the user
@@ -221,6 +224,11 @@
     switch (a.code) {
       case 'hooks': return [`Hook ${HOOKS[a.state] || '异常'}，收不到会话事件，监控不会生效。`, a.state === 'gone' ? [] : [['查看并安装 Hook', 'hooks', {root: a.root}]]];
       case 'continue': return [DUE[a.why] || '额度恢复了，可以继续这个会话。', [proceed, ...(a.why === 'open' ? [['以后改为在副本中自动继续', 'fork']] : []), ...(a.why === 'external' ? [['没有外部作业，或都已登记', 'external']] : [])]];
+      case 'usage-incomplete': return ['额度报告缺少对应窗口或重置时间，暂不续跑。稍后会再次核对。', [['读取额度', 'usage'], go]];
+      case 'usage-budget': return ['额度读取次数已用完，尚未确认恢复。可以手动读取一次。', [['读取额度', 'usage'], go]];
+      case 'session-folder': return ['会话目录与登记的项目不符，已暂停自动操作。请在实际工作目录打开会话并刷新。', []];
+      case 'resume-stopped': return ['上次续跑已中断。' + problem(a.why), [go]];
+      case 'evidence-changed': return [name + '验收文件已经变化，请让 Claude 重新核对并给出完成行。', [go]];
       case 'usage-unknown': return ['无法确认额度恢复，已暂停续跑。', [['读取额度', 'usage'], go]];
       case 'reported-limit': return ['回复提到额度中断，工作未完成。尚无官方额度读数佐证，暂不续跑。', [['读取额度', 'usage'], go]];
       case 'suspected-checkpoint': return ['疑似因额度提前收尾，工作未完成。尚无明确的限额事件，不自动续跑。', [go]];
@@ -250,7 +258,7 @@
         const r = x?.runs.find(y => y.id === a.action);
         return [`${name}${r ? runText(r) : '上次审阅没有完成'}。`, r?.reason === 'credential' ? [['我检查过了，仍然送审', 'retry', {allow_flagged: true}]] : [['重新送审', 'retry']]];
       }
-      case 'confirm': return [`${name}完成之后会话又有新活动，结论还成立吗？`, [['仍然成立，送审', 'confirm'], go]];
+      case 'confirm': return [`${name}完成结果待核对，结论还成立吗？`, [['仍然成立，送审', 'confirm'], go]];
       case 'attempts': return [`${name}审阅次数用完了。`, [['再审一次', 'retry']]];
       case 'external': return [`${name}还没确认外部作业的情况，自动步骤不会启动。`, [['没有外部作业，或都已登记', 'external']]];
       case 'deadline': return [`${name}有效期已过。`, [['延长 3 天', 'extend'], ['停止跟踪', 'disable']]];
@@ -262,10 +270,11 @@
   // ------------------------------------------------ self-check
 
   const CHECK = {
-    python: 'Python', tool: '命令行部分', claude: 'Claude Code', 'claude-login': 'Claude Code 登录', codex: 'Codex', 'codex-login': 'Codex 登录', list: '会话列表', usage: '额度读取', isolation: '审阅隔离', hooks: '项目 Hook', 'hook-errors': 'Hook 运行',
+    timezone: '时区数据', python: 'Python', tool: '命令行部分', claude: 'Claude Code', 'claude-login': 'Claude Code 登录', codex: 'Codex', 'codex-login': 'Codex 登录', list: '会话列表', usage: '额度读取', isolation: '审阅隔离', hooks: '项目 Hook', 'hook-errors': 'Hook 运行',
   };
   function checkText(c, now = nowS()) {
     switch (c.id) {
+      case 'timezone': return c.ok ? ['可用', ''] : ['缺少 IANA 数据', '按本机时间解析，请核对系统时区'];
       case 'python': return [c.version, c.ok ? '' : '需要 3.10 或更新'];
       case 'tool': return [c.version, c.ok ? '' : '自检没有通过，请重新安装'];
       case 'claude': case 'codex': return [c.version || '', c.ok ? '' : c.code ? problem(c.code) : c.least ? `自动续跑需要 ${c.least} 或更新` : '读不到版本'];

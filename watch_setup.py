@@ -23,7 +23,6 @@ def settings_root(folder):
     """The folder whose .claude/settings.local.json Claude Code reads for a session started in `folder`:
     the repository root, for a worktree the main checkout, otherwise the folder itself."""
     folder = P(folder).expanduser().resolve()
-    if os.name == "nt": return folder
     for base in (folder, *folder.parents):
         mark, root = base / ".git", base
         if not mark.exists(): continue
@@ -41,20 +40,20 @@ def settings_root(folder):
 def hook_command(home, event):
     """Always exits 0 and stays silent on errors: a broken tracker must never block a prompt or a stop."""
     parts = [sys.executable, "-E", "-s", str(TOOL), "--home", str(home), "hook"]
-    if os.name == "nt":
-        quote = lambda x: "'" + x.replace("'", "''") + "'"
-        call = "& " + " ".join(map(quote, parts)) + " 2>$null"
-        if event == "PostToolBatch": call = f"if (Test-Path {quote(str(home / 'notice'))}) {{ {call} }}"
-        return call + "; exit 0"
     call = shlex.join(parts) + " 2>/dev/null || true"
     return f"[ ! -f {shlex.quote(str(home / 'notice'))} ] || " + call if event == "PostToolBatch" else call
+
+
+def direct_hook(home):
+    """Exec form preserves the original UTF-8 JSON pipe, including on Windows."""
+    return {"type": "command", "command": sys.executable, "timeout": 10,
+            "args": ["-E", "-s", "-X", "utf8", str(TOOL), "--home", str(home), "hook"]}
 
 
 def make_hooks(home):
     home, config = P(home).expanduser().resolve(), {}
     for event in EVENTS:
-        hook = {"type": "command", "command": hook_command(home, event), "timeout": 10}
-        if os.name == "nt": hook["shell"] = "powershell"
+        hook = direct_hook(home) if os.name == "nt" else {"type": "command", "command": hook_command(home, event), "timeout": 10}
         config[event] = [{"matcher": "|".join(QUOTA), "hooks": [hook]} if event == "Notification" else {"hooks": [hook]}]
     return {"hooks": config}
 
@@ -62,7 +61,7 @@ def make_hooks(home):
 def read_settings(folder):
     root = settings_root(folder)
     file = root / SETTINGS
-    if file.parent.is_symlink() or file.is_symlink(): raise Problem("settings-link", "the project's .claude folder or settings file is a link", file=str(file))
+    if core.is_link(file.parent) or core.is_link(file): raise Problem("settings-link", "the project's .claude folder or settings file is a link", file=str(file))
     if not file.exists(): return root, file, None, {}
     if not file.is_file() or file.stat().st_size > 1_000_000: raise Problem("settings-file", "the project settings file is not a plain small file", file=str(file))
     text = file.read_text(encoding="utf-8")
@@ -74,9 +73,22 @@ def read_settings(folder):
     return root, file, text, data
 
 
+def ours(hook):
+    if not isinstance(hook, dict) or not isinstance(hook.get("command"), str): return False
+    args = hook.get("args")
+    if args is None: return bool(OURS.search(hook["command"]))
+    return (isinstance(args, list) and len(args) >= 4 and all(isinstance(x, str) for x in args)
+            and re.split(r"[\\/]", args[-4])[-1] == "watch.py" and args[-3] == "--home" and args[-1] == "hook")
+
+
 def our_hooks(data):
-    return [(event, hook["command"]) for event, groups in data.get("hooks", {}).items() for g in groups for hook in g.get("hooks", [])
-            if isinstance(hook, dict) and isinstance(hook.get("command"), str) and OURS.search(hook["command"])]
+    return [(event, hook, g.get("matcher")) for event, groups in data.get("hooks", {}).items()
+            for g in groups for hook in g.get("hooks", []) if ours(hook)]
+
+
+def hook_homes(found):
+    return {hook["args"][-2] if hook.get("args") else command_home(hook["command"])
+            for _, hook, _ in found}
 
 
 def command_home(command):
@@ -95,15 +107,18 @@ def hooks_state(folder, home):
     except (Problem, OSError, UnicodeDecodeError) as ex:
         return {"state": "broken", "code": getattr(ex, "code", "settings-file"), "file": getattr(ex, "detail", {}).get("file")}
     found = our_hooks(data)
-    want = [(event, groups[0]["hooks"][0]["command"]) for event, groups in make_hooks(home)["hooks"].items()]
-    homes = {command_home(c) for _, c in found}
-    state = ("none" if not found else "disabled" if data.get("disableAllHooks") else "ok" if sorted(found) == sorted(want)
+    want = our_hooks(make_hooks(home))
+    homes = hook_homes(found)
+    state = ("none" if not found else "disabled" if data.get("disableAllHooks") else "ok" if sorted(found, key=core.j) == sorted(want, key=core.j)
              else "other" if homes - {str(home)} else "old")
     return {"state": state, "file": str(file)}
 
 
 def git(root, *args):
-    try: return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10)
+    cli = run.windows_executable("git", os.get_exec_path(), ()) if os.name == "nt" else "git"
+    if not cli: return None
+    try: return subprocess.run([cli, "-C", str(root), *args], capture_output=True, encoding="utf-8",
+                               stdin=subprocess.DEVNULL, timeout=10, creationflags=run.HIDDEN)
     except (OSError, subprocess.TimeoutExpired): return None
 
 
@@ -112,13 +127,13 @@ def hooks_plan(folder, home, remove=False):
     home = P(home).expanduser().resolve()
     root, file, before, data = read_settings(folder)
     if data.get("disableAllHooks") and not remove: raise Problem("hooks-disabled", "hooks are switched off in the project settings", file=str(file))
-    homes = {command_home(c) for _, c in our_hooks(data)} - {str(home), None}
+    homes = hook_homes(our_hooks(data)) - {str(home), None}
     new = json.loads(json.dumps(data))
     hooks = new.setdefault("hooks", {})
     for event in list(hooks):
         kept = []
         for g in hooks[event]:
-            rest = [x for x in g.get("hooks", []) if not (isinstance(x, dict) and isinstance(x.get("command"), str) and OURS.search(x["command"]))]
+            rest = [x for x in g.get("hooks", []) if not ours(x)]
             if rest or not g.get("hooks"): kept.append(g | {"hooks": rest} if "hooks" in g else g)
         if kept: hooks[event] = kept
         else: del hooks[event]
@@ -146,7 +161,7 @@ def hooks_apply(folder, home, remove=False, expect=None):
         if where and where.returncode == 0:
             target = P(plan["folder"]) / where.stdout.strip()
             target.parent.mkdir(exist_ok=True)
-            if target.is_symlink() or target.parent.is_symlink(): raise Problem("settings-link", "exclude file is a link", file=str(target))
+            if core.is_link(target) or core.is_link(target.parent): raise Problem("settings-link", "exclude file is a link", file=str(target))
             old = target.read_text(encoding="utf-8") if target.exists() else ""
             with target.open("a", encoding="utf-8") as f: f.write(("" if not old or old.endswith("\n") else "\n") + "/" + SETTINGS + "\n")
     if plan["changed"]:
@@ -164,9 +179,9 @@ def hooks_apply(folder, home, remove=False, expect=None):
 # ---------------------------------------------------------------- sessions to choose from
 
 def same_project(cwd, root):
-    if not isinstance(cwd, str): return False
-    cwd, root = P(cwd), P(root)
-    return cwd == root or root in cwd.parents or cwd in root.parents or settings_root(cwd) == settings_root(root)
+    if not isinstance(cwd, str) or not P(cwd).is_absolute(): return False
+    cwd, root = P(cwd).resolve(), P(root).resolve()
+    return cwd == root or root in cwd.parents or settings_root(cwd) == settings_root(root)
 
 
 def sessions(store, root=None):
@@ -212,8 +227,10 @@ def doctor(store, deep=True):
     """Every precondition as {id, ok, ...}: ok is None when it cannot be told."""
     out = []
     def add(what, ok, /, **detail): out.append({"id": what, "ok": ok} | detail)
+    zones = core.has_zone_data()
+    add("timezone", zones or None, local_fallback=not zones)
     add("python", sys.version_info >= (3, 10), version=".".join(map(str, sys.version_info[:3])), path=sys.executable)
-    p = subprocess.run([sys.executable, "-E", "-s", str(TOOL), "--home", str(store.home), "hook", "--self-test"], capture_output=True, text=True, timeout=30)
+    p = subprocess.run([sys.executable, "-E", "-s", str(TOOL), "--home", str(store.home), "hook", "--self-test"], capture_output=True, text=True, timeout=30, creationflags=run.HIDDEN)
     add("tool", p.stdout.strip() == "ok", version=core.VERSION, path=str(TOOL), home=str(store.home))
     for name, least in (("claude", run.MIN_CLAUDE), ("codex", ())):
         try:
@@ -250,7 +267,7 @@ def purge(store, days=30):
     with store.tx(False) as c: busy = {r["id"] for r in c.execute("select id from actions where status in ('claimed','dispatching')")}
     for base in ("review-inbox", "runs"):
         for folder in (store.home / base).glob("*"):
-            if folder.is_symlink() or not folder.is_dir() or folder.name in busy or not re.fullmatch(r"[0-9a-f]{32}", folder.name): continue
+            if core.is_link(folder) or not folder.is_dir() or folder.name in busy or not re.fullmatch(r"[0-9a-f]{32}", folder.name): continue
             if folder.stat().st_mtime >= limit: continue
             size += sum(f.stat().st_size for f in folder.rglob("*") if f.is_file() and not f.is_symlink())
             shutil.rmtree(folder)
@@ -263,5 +280,5 @@ def forget_session(store, session):
     for action in store.forget(session):
         for base in ("review-inbox", "runs"):
             folder = store.home / base / action
-            if folder.is_dir() and not folder.is_symlink(): shutil.rmtree(folder)
+            if folder.is_dir() and not core.is_link(folder): shutil.rmtree(folder)
     return {"session": session}
